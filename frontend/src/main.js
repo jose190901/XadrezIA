@@ -1,0 +1,1172 @@
+import { loadCore } from './wasm.js';
+import { sound as sharedSound } from './sound.js';
+import { BoardView } from './board.js';
+import { PUZZLES } from './puzzles.js';
+import * as api from './api.js';
+
+const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+const AI_NAMES = {
+  random: { name: 'Iniciante', rating: 'N\u00edvel 1 \u00b7 joga ao acaso' },
+  novice: { name: 'Aprendiz', rating: 'N\u00edvel 2 \u00b7 come\u00e7a a enxergar' },
+  club: { name: 'Clube', rating: 'N\u00edvel 3 \u00b7 t\u00e1ticas simples' },
+  expert: { name: 'Expert', rating: 'N\u00edvel 4 \u00b7 busca 3 lances' },
+  master: { name: 'Mestre', rating: 'N\u00edvel 5 \u00b7 busca profunda' },
+};
+
+const $ = (id) => document.getElementById(id);
+const SOUND_ON_ICON = "data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27 fill=%27none%27 stroke=%27%23ffffff%27 stroke-width=%272%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27%3E%3Cpath d=%27M11 5 6 9H2v6h4l5 4V5z%27 fill=%27%23ffffff%27 stroke=%27%23ffffff%27/%3E%3Cpath class=%27wave%27 d=%27M15.5 8.5a5 5 0 0 1 0 7%27/%3E%3Cpath class=%27wave%27 d=%27M19 5a10 10 0 0 1 0 14%27/%3E%3C/svg%3E";
+const SOUND_OFF_ICON = "data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27 fill=%27none%27 stroke=%27%23ffffff%27 stroke-width=%272%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27%3E%3Cpath d=%27M11 5 6 9H2v6h4l5 4V5z%27 fill=%27%23ffffff%27 stroke=%27%23ffffff%27/%3E%3Cpath d=%27M23 9l-6 6M17 9l6 6%27 stroke=%27%23ef6b64%27/%3E%3C/svg%3E";
+const START_TIME_MS = 10 * 60 * 1000;
+
+class Game {
+  constructor(core, sound) {
+    this.core = core;
+    this.sound = sound;
+    this.board = new BoardView($('board'));
+    this.moves = [];            // UCI
+    this.promotionUi = null;    // {from, to}
+    this.thinking = false;
+    this.over = false;
+    this.engineColor = 'b';
+    this.playerColor = 'w';
+    this.level = 'random';
+    this.result = null;
+    this.hintMove = null;
+    this.clock = { w: START_TIME_MS, b: START_TIME_MS };
+    this.timer = null;
+    this.lastTick = 0;
+    this.clockEnabled = true;
+    this.showDots = true;
+    this.showEval = true;
+    this.history = [];          // snapshots para "voltar"
+    this.sessionId = 0;
+
+    this.bindBoard();
+    this.bindUi();
+    this.renderAll();
+    this.newGame({ flip: false, clock: true, color: 'w' });
+  }
+
+  // ------------------------------------------------------------ estado
+  async newGame({ flip = false, clock = true, color = 'w' } = {}) {
+    this.sessionId++;
+    const session = this.sessionId;
+    this.thinking = false;
+    this.engineRunning = false;
+    this.hintMove = null;
+    this.clockEnabled = clock;
+    this.extraFen = null;
+    this.puzzleMode = false;
+    this.puzzleSolution = null;
+    this._stateKey = null;
+    this.engineRunning = false;
+    if (color === 'r' || flip) color = Math.random() < 0.5 ? 'w' : 'b';
+    this.playerColor = color;
+    this.engineColor = this.playerColor === 'w' ? 'b' : 'w';
+    this.engineTurnColor = this.engineColor;
+    this.moves = [];
+    this.selected = null;
+    this._stateCache = null;
+    this.over = false;
+    this.result = null;
+    this.promotionUi = null;
+    this.thinking = false;
+    this.hintMove = null;
+    this.clock = { w: START_TIME_MS, b: START_TIME_MS };
+    this.board.setOrientation(this.playerColor);
+    this.sound.play('game-start');
+    this.refreshStatus();
+    this.stopClock();
+    $('modalResult').hidden = true;
+    this.renderAll();
+    if (this.clockEnabled) this.startClock();
+    // se a IA e branca, ela comeca
+    if (this.state.turn === this.engineTurnColor) {
+      await this.enginePlay(session);
+    } else {
+      this.syncServer();
+    }
+  }
+
+  get state() {
+    const ms = this.moves || [];
+    const key = (this.extraFen || '') + '|' + ms.join(' ');
+    if (this._stateKey === key && this._stateCache) return this._stateCache;
+    this._stateKey = key;
+    if (!this.extraFen) {
+      const st = this.core.position(ms);
+      this._stateCache = (!st || st.error) ? { fen: START_FEN, turn: 'w', legal: 0, check: false, mate: false, over: false, status: 'ongoing', moves: [] } : st;
+      const c = this._stateCache;
+      if (!c.turn) c.turn = (c.fen && c.fen.split(' ')[1]) || 'w';
+      if (!Array.isArray(c.moves)) c.moves = [];
+      c.mate = c.status === 'checkmate';
+      c.over = c.status === 'checkmate' || c.status === 'stalemate' || c.status === 'draw';
+      if (c.legal == null) c.legal = c.moves.length;
+      return c;
+    }
+    const fen = this.replayFen(this.extraFen, ms);
+    const moves = this.core.legalMoves(fen) || [];
+    const check = this.isCheck(fen);
+    this._stateCache = {
+      fen, moves, check,
+      mate: check && moves.length === 0,
+      over: moves.length === 0,
+      status: moves.length === 0 ? (check ? 'checkmate' : 'stalemate') : 'ongoing',
+      turn: fen.split(' ')[1] === 'b' ? 'b' : 'w',
+    };
+    return this._stateCache;
+  }
+
+  // reaplica lances UCI numa FEN (puzzles e posicoes customizadas)
+  replayFen(fen, moves) {
+    const board = this.parseBoard(fen);
+    const parts = fen.split(' ');
+    let turn = parts[1] || 'w';
+    let ep = parts[3] || '-';
+    for (const mv of moves) {
+      const from = mv.slice(0, 2), to = mv.slice(2, 4);
+      const piece = board[from];
+      if (piece) {
+        delete board[from];
+        if (piece[1] === 'k' && Math.abs(from.charCodeAt(0) - to.charCodeAt(0)) === 2) {
+          const rank = from[1];
+          if (to[0] === 'g') { board['f' + rank] = board['h' + rank]; delete board['h' + rank]; }
+          if (to[0] === 'c') { board['d' + rank] = board['a' + rank]; delete board['a' + rank]; }
+        }
+        if (piece[1] === 'p' && from[0] !== to[0] && !board[to]) delete board[to[0] + from[1]];
+        board[to] = piece[0] + (mv.length === 5 ? mv[4] : piece[1]);
+        if (piece[1] === 'p' && Math.abs(from[1] - to[1]) === 2) ep = from[0] + ((Number(from[1]) + Number(to[1])) / 2);
+        else ep = '-';
+      }
+      turn = turn === 'w' ? 'b' : 'w';
+    }
+    return `${this.boardToFen(board)} ${turn} - ${ep} 0 1`;
+  }
+
+  boardToFen(board) {
+    const rows = [];
+    for (let r = 8; r >= 1; r--) {
+      let empty = 0, row = '';
+      for (const f of 'abcdefgh') {
+        const p = board[f + r];
+        if (!p) { empty++; continue; }
+        if (empty) { row += empty; empty = 0; }
+        row += p[0] === 'w' ? p[1].toUpperCase() : p[1];
+      }
+      if (empty) row += empty;
+      rows.push(row);
+    }
+    return rows.join('/');
+  }
+
+  isCheck(fen) {
+    const board = this.parseBoard(fen);
+    const turn = fen.split(' ')[1] === 'b' ? 'b' : 'w';
+    let king = null;
+    for (const [sq, p] of Object.entries(board)) if (p === turn + 'k') { king = sq; break; }
+    if (!king) return false;
+    const kf = king.charCodeAt(0) - 97, kr = Number(king[1]);
+    const opp = turn === 'w' ? 'b' : 'w';
+    const at = (f, r) => (f >= 0 && f < 8 && r >= 1 && r <= 8) ? board['abcdefgh'[f] + r] : null;
+    for (const [df, dr] of [[1,2],[2,1],[2,-1],[1,-2],[-1,-2],[-2,-1],[-2,1],[-1,2]]) {
+      if (at(kf + df, kr + dr) === opp + 'n') return true;
+    }
+    for (const [df, dr] of [[1,1],[1,-1],[-1,1],[-1,-1]]) {
+      for (let i = 1; i < 8; i++) {
+        const p = at(kf + df * i, kr + dr * i);
+        if (!p) continue;
+        if (p[0] === opp && (p[1] === 'b' || p[1] === 'q' || (p[1] === 'p' && i === 1 && dr === (opp === 'w' ? 1 : -1)))) return true;
+        break;
+      }
+    }
+    for (const [df, dr] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      for (let i = 1; i < 8; i++) {
+        const p = at(kf + df * i, kr + dr * i);
+        if (!p) continue;
+        if (p[0] === opp && (p[1] === 'r' || p[1] === 'q' || (p[1] === 'k' && i === 1))) return true;
+        break;
+      }
+    }
+    return false;
+  }
+
+  get turn() { return this.state.turn; }
+
+  legalFrom(sq) {
+    return this.state.moves.filter((m) => m.startsWith(sq));
+  }
+
+  // ------------------------------------------------------------ regras
+  applyMove(uci) {
+    if (this.over || this.thinking) return false;
+    const st = this.state;
+    if (!st.moves.includes(uci)) { this.sound.play('illegal'); return false; }
+    this.sessionId++;
+    this.moves.push(uci);
+    this.afterMove(uci, st);
+    if (this.puzzleMode) { this.checkPuzzle(); return true; }
+    this.syncServer();
+    this.maybeEngineTurn();
+    return true;
+  }
+
+  afterMove(uci, beforeState) {
+    const fig = this.figureOutSound(uci, beforeState);
+    const st = this.state;
+    if (st.mate) this.sound.play('game-end');
+    else if (st.check) this.sound.play('move-check');
+    else this.sound.play(fig);
+    this.flushPromotion(uci);
+    this.renderAll();
+    if (st.over) {
+      this.finish(st);
+    } else if (this.clockEnabled) {
+      this.startClock();
+    }
+  }
+
+  figureOutSound(uci, before) {
+    const from = uci.slice(0, 2);
+    const to = uci.slice(2, 4);
+    const piece = this.pieceAt(before, from);
+    const target = this.pieceAt(before, to);
+    const isEngine = before.turn === this.engineColor;
+    if (uci.length === 5) return 'promote';
+    if (piece && piece[1] === 'k' && Math.abs(from.charCodeAt(0) - to.charCodeAt(0)) === 2) return 'castle';
+    if (piece && piece[1] === 'p' && from[0] !== to[0] && !target) return 'capture';
+    if (target) return 'capture';
+    return isEngine ? 'move-opponent' : 'move-self';
+  }
+
+  pieceAt(state, sq) {
+    const fen = state.fen;
+    const rows = fen.split(' ')[0].split('/');
+    const rank = 8 - Number(sq[1]);
+    let file = 0;
+    const idx = sq.charCodeAt(0) - 97;
+    for (const ch of rows[rank] || '') {
+      if (ch >= '1' && ch <= '8') { file += Number(ch); continue; }
+      if (file === idx) return ch === ch.toUpperCase() ? 'w' + ch.toLowerCase() : 'b' + ch.toLowerCase();
+      file++;
+    }
+    return null;
+  }
+
+  flushPromotion(uci) {
+    this.promotionUi = null;
+    $('promo').hidden = true;
+  }
+
+  // ------------------------------------------------------------ IA
+  async maybeEngineTurn() {
+    if (this.over || this.thinking) return;
+    if (this.state.turn !== this.engineColor) return;
+    const session = this.sessionId;
+    await this.enginePlay(session);
+  }
+
+  wasmBest(fen, label) {
+    const wasmLabel = label === 'master' ? 'master' : label;
+    const time = label === 'random' ? 40 : label === 'novice' ? 150 : label === 'club' ? 500 : label === 'expert' ? 1200 : 2200;
+    try {
+      const res = this.core.search(fen, wasmLabel, time);
+      if (res && res.move) return res.move;
+      if (res && res.error) console.warn('WASM search:', res.error);
+    } catch (err) {
+      console.warn('WASM search falhou, usando fallback JS:', err);
+    }
+    return null;
+  }
+
+  async enginePlay(session) {
+    if (this.over || this.engineRunning) return;
+    this.engineRunning = true;
+    this.thinking = true;
+    this.refreshStatus();
+    const started = performance.now();
+    try {
+      const st = this.state;
+      let move = null;
+      const label = this.level;
+      // Niveis fortes combinam com a IA Python estudada; iniciante usa Rust/WASM rapido.
+      if ((label === 'expert' || label === 'master') && this.serverOnline) {
+          const res = await api.engineMove(st.fen, label);
+        if (res && res.move) move = res.move;
+      }
+      if (!move) {
+        move = this.wasmBest(st.fen, label);
+        if (!move) console.warn('WASM sem lance para', label, st.fen);
+      }
+      if (!move) {
+        const legal = st.moves;
+        move = legal[Math.floor(Math.random() * legal.length)];
+      }
+      // pequena pausa estetica para o spinner aparecer
+      const minDelay = label === 'random' ? 250 : 420;
+      const elapsed = performance.now() - started;
+      if (elapsed < minDelay) await new Promise((r) => setTimeout(r, minDelay - elapsed));
+      if (session !== this.sessionId || this.over) return;
+      if (this.state.turn !== this.engineColor) return;
+      if (!this.state.moves.includes(move)) {
+        const legal = this.state.moves;
+        move = legal[Math.floor(Math.random() * legal.length)];
+      }
+      const before = this.state;
+      this.moves.push(move);
+      const after = this.state;
+      const piece = this.pieceAt(before, move.slice(0, 2));
+      const target = this.pieceAt(before, move.slice(2, 4));
+      if (after.mate) this.sound.play('game-end');
+      else if (after.check) this.sound.play('move-check');
+      else if (move.length === 5) this.sound.play('promote');
+      else if (piece && piece[1] === 'k' && Math.abs(move.charCodeAt(0) - move.charCodeAt(2)) === 2) this.sound.play('castle');
+      else if (target || (piece && piece[1] === 'p' && move[0] !== move[2] && !target)) this.sound.play('capture');
+      else this.sound.play('move-opponent');
+      this.renderAll();
+      if (after.over) this.finish(after);
+      else this.syncServer();
+    } finally {
+      this.engineRunning = false;
+      this.thinking = false;
+      this.refreshStatus();
+    }
+  }
+
+  renderSoundIcon() {
+    const btn = $('btnSound');
+    const img = btn.querySelector('img');
+    if (img) img.src = this.sound.enabled ? SOUND_ON_ICON : SOUND_OFF_ICON;
+    btn.setAttribute('aria-pressed', String(!this.sound.enabled));
+  }
+
+  // ------------------------------------------------------------ UI
+  bindUi() {
+    $('btnNew').addEventListener('click', () => this.showModal('modalNew'));
+    $('btnCancelNew').addEventListener('click', () => { $('modalNew').hidden = true; });
+    $('btnStart').addEventListener('click', () => {
+      let color = this.selectedColor();
+      if (color === 'r') color = Math.random() < 0.5 ? 'w' : 'b';
+      const flip = color === 'b';
+      const clock = $('optClock').checked;
+      const modalLvl = $('modalLevel') ? $('modalLevel').querySelector('button.active') : null;
+      $('modalNew').hidden = true;
+      $('modalResult').hidden = true;
+      if (modalLvl) this.setLevel(modalLvl.dataset.level);
+      this.newGame({ flip, clock, color });
+    });
+    if ($('modalLevel')) {
+      $('modalLevel').addEventListener('click', (e) => {
+        const btn = e.target.closest('button');
+        if (!btn) return;
+        for (const b of $('modalLevel').children) {
+          b.classList.toggle('active', b === btn);
+          b.setAttribute('aria-checked', String(b === btn));
+        }
+      });
+    }
+    $('btnFlip').addEventListener('click', () => {
+      this.board.setOrientation(this.board.orientation === 'w' ? 'b' : 'w');
+    });
+    $('btnSound').addEventListener('click', () => {
+      this.sound.enabled = !this.sound.enabled;
+      this.renderSoundIcon();
+      $('btnSound').setAttribute('aria-pressed', String(!this.sound.enabled));
+      $('setSound').checked = this.sound.enabled;
+      this.sound.unlock();
+      if (this.sound.enabled) this.sound.play('move-self');
+    });
+    $('btnHint').addEventListener('click', () => this.hint());
+    $('btnUndo').addEventListener('click', () => this.undo());
+    $('btnResign').addEventListener('click', () => this.resign());
+    $('btnCloseResult').addEventListener('click', () => { $('modalResult').hidden = true; });
+    $('btnRematch').addEventListener('click', () => {
+      $('modalResult').hidden = true;
+      this.newGame({ flip: this.playerColor === 'b', clock: this.clockEnabled, color: this.playerColor });
+    });
+    $('btnSettings').addEventListener('click', () => {
+      $('setSound').checked = this.sound.enabled;
+      $('setDots').checked = this.showDots;
+      $('setEval').checked = this.showEval;
+      this.showModal('modalSettings');
+    });
+    $('btnSaveSettings').addEventListener('click', () => {
+      this.sound.enabled = $('setSound').checked;
+      this.showDots = $('setDots').checked;
+      this.showEval = $('setEval').checked;
+      this.renderSoundIcon();
+      $('evalBar').style.opacity = this.showEval ? '1' : '0';
+      $('modalSettings').hidden = true;
+      this.renderAll();
+    });
+
+    // niveis
+    $('levelSelect').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      const newLvl = btn.dataset.level;
+      this.setLevel(newLvl);
+    });
+
+    // cor
+    $('sideSelect').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      for (const b of $('sideSelect').children) {
+        b.classList.toggle('active', b === btn);
+        b.setAttribute('aria-checked', String(b === btn));
+      }
+      $('optFlip').checked = btn.dataset.side === 'b';
+    });
+
+    // atalhos
+    window.addEventListener('keydown', (e) => {
+      if (e.target.matches('input, textarea')) return;
+      if (e.key === 'n' || e.key === 'N') { if ($('modalNew').hidden) this.showModal('modalNew'); else $('modalNew').hidden = true; }
+      else if (e.key === 'f' || e.key === 'F') this.board.setOrientation(this.board.orientation === 'w' ? 'b' : 'w');
+      else if (e.key === 'h' || e.key === 'H') this.hint();
+      else if (e.key === 'z' || e.key === 'Z') this.undo();
+      else if (e.key === 'r' || e.key === 'R') this.resign();
+      else if (e.key === 'Escape') {
+        for (const id of ['modalNew', 'modalSettings', 'modalResult']) $(id).hidden = true;
+        this.flushPromotion();
+        this.clearSelection();
+      }
+    });
+
+    // abas
+    for (const btn of document.querySelectorAll('.side-item[data-view]')) {
+      btn.addEventListener('click', () => {
+        for (const b of document.querySelectorAll('.side-item[data-view]')) b.classList.toggle('active', b === btn);
+        for (const v of document.querySelectorAll('.view')) v.classList.toggle('active', v.id === `view-${btn.dataset.view}`);
+        if (btn.dataset.view === 'puzzles' && window.__xa_refreshPuzzles) window.__xa_refreshPuzzles();
+        if (btn.dataset.view === 'engine') refreshEnginePanel();
+      });
+    }
+  }
+
+  setLevel(newLvl) {
+    if (!newLvl) return;
+    this.engineLevel = newLvl;
+    this.level = newLvl;
+    this.extraFen = null;
+    this.puzzleMode = false;
+    this.moves = [];
+    this._stateKey = null;
+    this._stateCache = null;
+    this.selected = null;
+    this.over = false;
+    this.result = null;
+    this.thinking = false;
+    this.engineRunning = false;
+    this.history = [];
+    this.sessionId++;
+    this.clock = { w: START_TIME_MS, b: START_TIME_MS };
+    this.board.clearHighlights();
+    this.sound.play('game-start');
+    for (const b of $('levelSelect').children) {
+      b.classList.toggle('active', b.dataset.level === newLvl);
+      b.setAttribute('aria-checked', String(b.dataset.level === newLvl));
+    }
+    this.updatePlayerCards();
+    this.renderAll();
+    this.refreshStatus();
+    if (!this.over && this.clockEnabled) this.startClock();
+    if (!this.over && this.state.turn === this.engineColor) this.maybeEngineTurn();
+  }
+
+  selectedColor() {
+    const active = $('sideSelect').querySelector('button.active');
+    return active ? active.dataset.side : 'w';
+  }
+
+  showModal(id) {
+    if (id === 'modalNew') {
+      const cur = this.level;
+      for (const b of document.querySelectorAll('#levelSelect button')) {
+        b.classList.toggle('active', b.dataset.level === cur);
+        b.setAttribute('aria-checked', String(b.dataset.level === cur));
+      }
+      if ($('modalLevel')) {
+        for (const b of $('modalLevel').children) {
+          b.classList.toggle('active', b.dataset.level === cur);
+          b.setAttribute('aria-checked', String(b.dataset.level === cur));
+        }
+      }
+      $('optFlip').checked = this.playerColor === 'b';
+      $('optClock').checked = this.clockEnabled;
+    }
+    $(id).hidden = false;
+  }
+
+  // ------------------------------------------------------------ tabuleiro: input
+  bindBoard() {
+    const el = $('board');
+    let drag = null;
+
+    const onPointerDown = (e) => {
+      if (this.over || this.thinking) return;
+      this.sound.unlock();
+      const sq = this.board.squareFromPoint(e.clientX, e.clientY);
+      if (!sq) return;
+      const st = this.state;
+      if (this.promotionUi) return;
+      if (st.turn !== this.playerColor) return;
+      const piece = this.pieceAt(st, sq);
+      const legal = this.legalFrom(sq);
+      if (piece && piece[0] === this.playerColor && legal.length) {
+        this.clearHint();
+        this.selected = sq;
+        this.board.clearHighlights();
+        this.board.setLastMove(...this.lastMoveSquares());
+        this.board.setSelected(sq);
+        if (this.showDots) this.board.setMoves(sq, legal, this.parseBoard(st.fen));
+        drag = { from: sq, x: e.clientX, y: e.clientY, moved: false };
+        try { el.setPointerCapture?.(e.pointerId); } catch (_) { /* sintetico */ }
+      } else if (this.selected) {
+        const target = this.tryMove(this.selected, sq);
+        if (!target) this.clearSelection();
+      }
+    };
+
+    const onPointerMove = (e) => {
+      if (!drag) return;
+      if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 6) drag.moved = true;
+    };
+
+    const onPointerUp = (e) => {
+      if (!drag) return;
+      const from = drag.from;
+      const wasDrag = drag.moved;
+      drag = null;
+      if (!wasDrag) {
+        // clique simples: selecao ja feita no pointerdown; reaplica marcas
+        this.board.clearHighlights();
+        this.board.setLastMove(...this.lastMoveSquares());
+        this.board.setSelected(from);
+        if (this.showDots) this.board.setMoves(from, this.legalFrom(from), this.parseBoard(this.state.fen));
+        return;
+      }
+      const to = this.board.squareFromPoint(e.clientX, e.clientY);
+      if (to && to !== from) {
+        const ok = this.tryMove(from, to);
+        if (!ok) this.clearSelection();
+      } else {
+        this.board.clearHighlights();
+        this.board.setLastMove(...this.lastMoveSquares());
+        this.board.setSelected(from);
+        if (this.showDots) this.board.setMoves(from, this.legalFrom(from), this.parseBoard(this.state.fen));
+      }
+    };
+
+    el.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+  }
+
+  parseBoard(fen) {
+    const board = {};
+    const rows = fen.split(' ')[0].split('/');
+    for (let r = 0; r < 8; r++) {
+      let f = 0;
+      for (const ch of rows[r]) {
+        if (ch >= '1' && ch <= '8') { f += Number(ch); continue; }
+        board['abcdefgh'[f] + (8 - r)] = ch === ch.toUpperCase() ? 'w' + ch.toLowerCase() : 'b' + ch.toLowerCase();
+        f++;
+      }
+    }
+    return board;
+  }
+
+  clearSelection() {
+    this.selected = null;
+    this.board.clearHighlights();
+    this.board.setLastMove(...this.lastMoveSquares());
+    this.renderAll();
+  }
+
+  clearHint() {
+    this.hintMove = null;
+    this.renderAll();
+  }
+
+  lastMoveSquares() {
+    if (!this.moves.length) return [null, null];
+    const last = this.moves[this.moves.length - 1];
+    return [last.slice(0, 2), last.slice(2, 4)];
+  }
+
+  // tenta executar um lance do jogador; retorna true se consumiu o input
+  tryMove(from, to) {
+    const st = this.state;
+    const candidates = st.moves.filter((m) => m.startsWith(from + to));
+    if (!candidates.length) { this.sound.play('illegal'); return false; }
+    if (candidates.length === 1) {
+      this.applyMove(candidates[0]);
+      return true;
+    }
+    // promocao: mostra seletor
+    const color = st.turn;
+    this.openPromotion(from, to, color, candidates);
+    return true;
+  }
+
+  openPromotion(from, to, color, candidates) {
+    this.promotionUi = { from, to };
+    const promo = $('promo');
+    promo.innerHTML = '';
+    const order = ['q', 'r', 'b', 'n'];
+    promo.hidden = false;
+    // posiciona sobre a casa de destino
+    const cell = this.board.squares.get(to);
+    const wrap = $('boardWrap');
+    if (cell && wrap) {
+      const wrapRect = wrap.getBoundingClientRect();
+      const cellRect = cell.getBoundingClientRect();
+      const columns = 4;
+      const totalW = columns * 60;
+      let left = cellRect.left - wrapRect.left + cellRect.width / 2 - totalW / 2;
+      left = Math.max(4, Math.min(wrapRect.width - totalW - 4, left));
+      let top = cellRect.top - wrapRect.top - 62;
+      if (top < 4) top = cellRect.bottom - wrapRect.top + 4;
+      top = Math.max(4, Math.min(wrapRect.height - 62, top));
+      promo.style.left = `${left}px`;
+      promo.style.top = `${top}px`;
+    } else {
+      promo.style.left = '50%';
+      promo.style.top = '50%';
+    }
+    for (const p of order) {
+      const mv = candidates.find((c) => c.length === 5 && c[4] === p);
+      if (!mv) continue;
+      const btn = document.createElement('button');
+      btn.style.backgroundImage = `url(assets/pieces/${color}${p}.png)`;
+      btn.setAttribute('aria-label', { q: 'Promover a dama', r: 'Promover a torre', b: 'Promover a bispo', n: 'Promover a cavalo' }[p]);
+      btn.addEventListener('click', () => {
+        this.flushPromotion();
+        this.applyMove(mv);
+      });
+      promo.appendChild(btn);
+    }
+  }
+
+  // ------------------------------------------------------------ render
+  renderAll() {
+    const st = this.state;
+    const cap = this.parseBoard(st.fen);
+    this.board.render(cap);
+    this.board.clearHighlights();
+    this.board.setLastMove(...this.lastMoveSquares());
+    // destaque de selecao e lances legais
+    if (this.selected && !this.over) {
+      this.board.setSelected(this.selected);
+      if (this.showDots) this.board.setMoves(this.selected, this.legalFrom(this.selected), cap);
+    }
+    // xeque: rei do lado a jogar
+    if (st.check && !st.mate) {
+      for (const [sq, piece] of Object.entries(cap)) {
+        if (piece === st.turn + 'k') this.board.setCheck(sq);
+      }
+    }
+    // dica
+    if (this.hintMove) this.board.setHint(this.hintMove.slice(0, 2), this.hintMove.slice(2, 4));
+    this.renderMoves();
+    this.renderEval(st);
+    this.refreshStatus();
+    this.updatePlayerCards();
+  }
+
+  renderMoves() {
+    const list = $('movesList');
+    if (!this.moves.length) {
+      list.innerHTML = '<div class="moves-empty">Nenhum lance ainda. Fa\u00e7a o primeiro lance!</div>';
+      return;
+    }
+    const parts = [];
+    for (let i = 0; i < this.moves.length; i += 2) {
+      const n = i / 2 + 1;
+      const w = this.san(i);
+      const b = i + 1 < this.moves.length ? this.san(i + 1) : '';
+      const latest = i + 2 >= this.moves.length ? 'latest' : '';
+      const latestB = i + 1 === this.moves.length - 1 ? 'latest' : '';
+      parts.push(`<div class="moves-row"><span class="num">${n}.</span><span class="mv ${latest}">${w}</span><span class="mv ${latestB}">${b}</span></div>`);
+    }
+    list.innerHTML = parts.join('');
+    list.scrollTop = list.scrollHeight;
+  }
+
+  // SAN simples a partir dos lances UCI (usa o nucleo para desambiguar).
+  san(index) {
+    const prefix = this.moves.slice(0, index);
+    const uci = this.moves[index];
+    if (!uci) return '';
+    try {
+      const before = this.core.position(prefix);
+      const after = this.core.position([...prefix, uci]);
+      if (!before || !after) return uci;
+      const cap = this.parseBoard(before.fen);
+      const from = uci.slice(0, 2), to = uci.slice(2, 4);
+      const piece = cap[from] || '';
+      const type = piece[1] || 'p';
+      const target = cap[to];
+      const legal = before.moves;
+      const prefixMoves = legal.filter((m) => m !== uci && m.slice(2, 4) === to);
+      const sameType = prefixMoves.filter((m) => (cap[m.slice(0, 2)] || '')[1] === type);
+      let san;
+      if (type === 'p') {
+        san = (from[0] !== to[0] ? from[0] : '') + (target || from[0] !== to[0] ? '' : '');
+        if (from[0] !== to[0]) san = from[0] + 'x';
+        san += to;
+        if (uci.length === 5) san += '=' + uci[4].toUpperCase();
+      } else {
+        san = type.toUpperCase();
+        const fileConflict = sameType.some((m) => m[0] === from[0]);
+        const rankConflict = sameType.some((m) => m[1] === from[1]);
+        if (fileConflict && rankConflict) san += from;
+        else if (fileConflict) san += from[1];
+        else if (rankConflict) san += from[0];
+        if (target) san += 'x';
+        san += to;
+      }
+      if (after.check) san += after.mate ? '#' : '+';
+      return san;
+    } catch { return uci; }
+  }
+
+  renderEval(st) {
+    const e = this.core.evalFen(st.fen);
+    const cp = e ? Math.max(-1000, Math.min(1000, e.score || 0)) : 0;
+    // probabilidade sigmoide: 0..100 para as brancas
+    const pct = 100 / (1 + Math.exp(-cp / 300));
+    const fill = $('evalFill');
+    fill.style.transform = `scaleY(${(pct / 100).toFixed(3)})`;
+    $('evalBar').setAttribute('aria-valuenow', String(Math.round(pct)));
+    const badge = $('evalBadge');
+    badge.textContent = (cp / 100).toFixed(1);
+    badge.style.color = pct > 55 ? '#1c1b19' : '#e8e7e5';
+    badge.style.background = pct > 55 ? 'rgba(255,255,255,.6)' : 'rgba(0,0,0,.45)';
+  }
+
+  refreshStatus() {
+    const st = this.state;
+    const dot = $('turnDot');
+    const text = $('statusText');
+    dot.classList.toggle('black', st.turn === 'b');
+    $('thinkSpinner').hidden = !this.thinking;
+    if (this.over) {
+      text.textContent = this.result ? `${this.result.title} \u2014 ${this.result.text}` : 'Fim de jogo';
+      return;
+    }
+    if (st.mate) { text.textContent = st.turn === 'w' ? 'Xeque-mate! Pretas vencem' : 'Xeque-mate! Brancas vencem'; return; }
+    if (st.over) { text.textContent = 'Empate'; return; }
+    if (this.thinking) { text.textContent = 'Xadrez IA pensando\u2026'; return; }
+    if (st.turn === this.playerColor) text.textContent = st.check ? 'Voc\u00ea est\u00e1 em xeque!' : 'Sua vez';
+    else text.textContent = st.check ? 'IA em xeque \u2014 pense r\u00e1pido!' : 'Vez do Xadrez IA';
+  }
+
+  updatePlayerCards() {
+    const ai = AI_NAMES[this.level] || AI_NAMES.random;
+    const topIsEngine = this.engineColor === 'b';
+    const topName = $('playerTop').querySelector('.player-name');
+    const topRating = $('playerTop').querySelector('.player-rating');
+    const bottomName = $('playerBottom').querySelector('.player-name');
+    const bottomRating = $('playerBottom').querySelector('.player-rating');
+    topName.textContent = topIsEngine ? 'Xadrez IA' : 'Voc\u00ea';
+    topRating.textContent = topIsEngine ? `${ai.name} \u00b7 ${ai.rating}` : 'Partida casual';
+    bottomName.textContent = topIsEngine ? 'Voc\u00ea' : 'Xadrez IA';
+    bottomRating.textContent = topIsEngine ? 'Partida casual' : `${ai.name} \u00b7 ${ai.rating}`;
+    $('playerTop').querySelector('.avatar').className = topIsEngine ? 'avatar ai-avatar' : 'avatar me-avatar';
+    const bottomIsEngine = !topIsEngine;
+    $('playerBottom').querySelector('.avatar').className = bottomIsEngine ? 'avatar ai-avatar' : 'avatar me-avatar';
+    $('playerTop').querySelector('.avatar').textContent = topIsEngine ? '\u265b' : 'V';
+    $('playerBottom').querySelector('.avatar').textContent = bottomIsEngine ? '\u265b' : 'V';
+    const turnSide = this.over ? null : this.state.turn;
+    const topSide = topIsEngine ? this.engineColor : this.playerColor;
+    const bottomSide = bottomIsEngine ? this.engineColor : this.playerColor;
+    for (const [el, side] of [[$('playerTop'), topSide], [$('playerBottom'), bottomSide]]) {
+      el.classList.toggle('turn-active', turnSide === side);
+      el.classList.toggle('turn-wait', turnSide !== null && turnSide !== side);
+    }
+  }
+
+  // ------------------------------------------------------------ relogios
+  startClock() {
+    this.stopClock();
+    if (!this.clockEnabled) return;
+    this.lastTick = performance.now();
+    this.timer = setInterval(() => this.tickClock(), 250);
+  }
+
+  stopClock() { if (this.timer) { clearInterval(this.timer); this.timer = null; } }
+
+  tickClock() {
+    if (this.over) return;
+    const now = performance.now();
+    const dt = now - this.lastTick;
+    this.lastTick = now;
+    const st = this.state;
+    const turn = st.turn;
+    this.clock[turn] = Math.max(0, this.clock[turn] - dt);
+    this.renderClock();
+    if (this.clock[turn] <= 0) {
+      const loser = turn;
+      const winner = loser === 'w' ? 'Pretas' : 'Brancas';
+      this.tagResult(winner, 'por tempo no rel\u00f3gio', loser === 'w' ? 0 : 1);
+      this.finish(this.state);
+    }
+  }
+
+  renderClock() {
+    for (const [id, side] of [['clockTop', 'b'], ['clockBottom', 'w']]) {
+      const el = $(id);
+      if (!el) continue;
+      const ms = this.clock[side];
+      const totalSec = Math.ceil(ms / 1000);
+      const m = Math.floor(totalSec / 60);
+      const s = totalSec % 60;
+      el.textContent = `${m}:${String(s).padStart(2, '0')}`;
+      el.classList.toggle('active', !this.over && this.state.turn === side && this.clockEnabled);
+      el.classList.toggle('low', ms < 30000);
+    }
+  }
+
+  // ------------------------------------------------------------ fim de jogo
+  tagResult(winner, reason, winnerSide) {
+    // winner: 'Brancas'|'Pretas'|'Empate'; winnerSide: 1|-1|0 em relacao ao jogador
+    const playerWon = winnerSide > 0;
+    const title = winner === 'Empate' ? 'Empate' : playerWon ? 'Voc\u00ea venceu! \u{1F3C6}' : 'Voc\u00ea perdeu';
+    const text = winner === 'Empate' ? reason : `${winner} vencem ${reason}`;
+    this.result = { title, text, winner, reason, playerWon };
+  }
+
+  checkPuzzle() {
+    const last = this.moves[this.moves.length - 1];
+    const st = this.state;
+    const solved = this.puzzleSolution ? last === this.puzzleSolution : (st.mate || st.status === 'checkmate' || st.over);
+    if (solved) {
+      this.over = true;
+      this.result = { title: 'Puzzle resolvido!', text: 'Mate em 1 encontrado.', winner: 'Brancas', reason: 'mate em 1', playerWon: true };
+      this.sound.play('game-end');
+      try {
+        const solved = JSON.parse(localStorage.getItem('xa_puzzles') || '[]');
+        const id = this.puzzleId ?? 0;
+        if (id && !solved.includes(id)) { solved.push(id); localStorage.setItem('xa_puzzles', JSON.stringify(solved)); }
+      } catch (err) { /* ignora */ }
+      this.refreshStatus();
+      $('resultBadge').textContent = 'OK';
+      $('resultBadge').style.color = '#81b64c';
+      $('resultTitle').textContent = this.result.title;
+      $('resultText').textContent = this.result.text;
+      $('modalResult').hidden = false;
+      return;
+    }
+    this.moves.pop();
+    this.sound.play('illegal');
+    toast('Ainda nao! Tente outro lance.', 1800);
+    this.clearSelection();
+  }
+
+  finish(st) {
+    if (this.over) return;
+    this.over = true;
+    this.stopClock();
+    this.thinking = false;
+    if (this.puzzleMode) {
+      if (st.mate || st.status === 'checkmate') {
+        this.result = { title: 'Puzzle resolvido!', text: 'Mate em 1 encontrado.', winner: 'Brancas', reason: 'mate em 1', playerWon: true };
+        $('resultBadge').textContent = 'OK';
+        $('resultBadge').style.color = '#81b64c';
+        $('resultTitle').textContent = this.result.title;
+        $('resultText').textContent = this.result.text;
+        $('modalResult').hidden = false;
+      } else {
+        this.over = false;
+      }
+      return;
+    }
+    let winner = 'Empate';
+    let reason = '';
+    let winnerSide = 0;
+    if (st.mate) {
+      if (st.turn === 'w') { winner = 'Pretas'; winnerSide = this.playerColor === 'b' ? 1 : -1; }
+      else { winner = 'Brancas'; winnerSide = this.playerColor === 'w' ? 1 : -1; }
+      reason = 'por xeque-mate';
+    } else if (st.status === 'flagged') {
+      this.tagResult(st.winner || 'Empate', 'por tempo', 0);
+    } else {
+      reason = st.status === 'stalemate' ? 'por afogamento' : 'por repeti\u00e7\u00e3o/regras';
+      winner = 'Empate';
+    }
+    if (!this.result) this.tagResult(winner, reason, winnerSide);
+    this.sound.play('game-end');
+    this.refreshStatus();
+    if (!this.puzzleMode) {
+      const wins = JSON.parse(localStorage.getItem('xa_wins') || '0');
+      if (this.result && this.result.playerWon) {
+        localStorage.setItem('xa_wins', String(Number(wins) + 1));
+        unlock('win1', 'Conquista: primeira vit?ria!');
+      }
+    }
+    this.reportGame();
+    const badge = $('resultBadge');
+    badge.textContent = winner === 'Empate' ? '\u00bd' : winner === 'Brancas' ? '\u2654' : '\u265a';
+    badge.style.color = winner === 'Empate' ? '#d3d1cc' : this.result.playerWon ? '#81b64c' : '#d9544d';
+    $('resultTitle').textContent = this.result.title;
+    $('resultText').textContent = this.result.text;
+    $('modalResult').hidden = false;
+  }
+
+  async reportGame() {
+    if (!this.serverOnline || this.puzzleMode) return;
+    try {
+      const res = await api.gameEnd(this.moves, this.engineColor, this.result ? this.result.winner : 'Empate');
+      if (res && res.status) this.updateStats(res.status);
+      else this.refreshStats();
+    } catch (e) { /* offline */ }
+  }
+
+  // ------------------------------------------------------------------ socket
+  // Envia o estado atual para o servidor Python: ele responde com o lance da IA
+  // (quando o nivel usa a IA estudada) e registra a partida para treinar o modelo.
+  async syncServer() {
+    if (!this.serverOnline || this.puzzleMode) return;
+    try {
+      const res = await api.reportMove({ moves: this.moves, fen: this.state.fen, engine_color: this.engineColor, level: this.level });
+      if (res && res.status) updateStats(res.status);
+    } catch (e) { /* servidor pode estar reiniciando */ }
+  }
+
+  resign() {
+    if (this.over) return;
+    const winner = this.playerColor === 'w' ? 'Pretas' : 'Brancas';
+    this.tagResult(winner, 'por desist\u00eancia', -1);
+    this.finish({ mate: false, status: 'resign' });
+  }
+
+  // desfaz o ultimo lance do jogador (e o lance da IA que veio depois)
+  undo() {
+    if (this.thinking || !this.moves.length || this.puzzleMode) return;
+    this.sessionId++;
+    this.over = false;
+    this.result = null;
+    $('modalResult').hidden = true;
+    let removed = 0;
+    while (this.moves.length) {
+      const st = this.state;
+      const last = this.moves[this.moves.length - 1];
+      // remove o lance mais recente; queremos parar apos remover um lance do jogador
+      const moverColor = st.turn === 'w' ? 'b' : 'w';
+      this.moves.pop();
+      removed++;
+      if (moverColor === this.playerColor) break;
+    }
+    if (removed === 0) return;
+    this.clearSelection();
+    if (this.clockEnabled) this.startClock();
+    this.renderAll();
+    this.syncServer();
+    // se a vez ficou com a IA, ela precisa jogar (ex.: voltou antes do lance dela)
+    if (this.state.turn === this.engineColor) this.maybeEngineTurn();
+  }
+
+  async hint() {
+    if (this.over || this.thinking) return;
+    const st = this.state;
+    if (st.turn !== this.playerColor) { toast('Espere a IA jogar.'); return; }
+    const res = this.core.search(st.fen, 'club', 600);
+    if (res && res.move) {
+      this.hintMove = res.move;
+      this.renderAll();
+      toast(`Dica: ${this.sanPreview(res.move)}`);
+      this.sound.play('move-self');
+    }
+  }
+
+  // converte o proximo lance em SAN aproximado para o toast da dica
+  sanPreview(uci) {
+    const before = this.state;
+    const cap = this.parseBoard(before.fen);
+    const piece = cap[uci.slice(0, 2)] || 'p';
+    const to = uci.slice(2, 4);
+    const target = cap[to];
+    if (piece[1] === 'p') return `${target ? uci[0] + 'x' : ''}${to}${uci.length === 5 ? '=' + uci[4].toUpperCase() : ''}`;
+    return piece[1].toUpperCase() + (target ? 'x' : '') + to;
+  }
+}
+
+// ================================================================ global app
+const state = { core: null, sound: null, game: null, serverOnline: false };
+
+function unlock(id, msg) {
+  try {
+    const list = JSON.parse(localStorage.getItem('xa_achievements') || '[]');
+    if (!list.includes(id)) {
+      list.push(id);
+      localStorage.setItem('xa_achievements', JSON.stringify(list));
+    }
+  } catch (err) { /* ignora */ }
+  toast(msg, 2600);
+}
+
+function toast(msg, ms = 2200) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.hidden = true; }, ms);
+}
+
+function updateStats(status) {
+  if (!status) return;
+  $('statLevel').textContent = status.level ?? '—';
+  $('statProgress').textContent = `${Math.round((status.levelProgress || 0) * 100)}%`;
+  $('statGames').textContent = status.gamesPlayed ?? '0';
+  $('statProgressFill').style.transform = `scaleX(${status.levelProgress || 0})`;
+  $('engLevel').textContent = status.level ?? '—';
+  $('engUpdates').textContent = status.updates ?? '0';
+  $('engGames').textContent = status.gamesPlayed ?? '0';
+  $('engRecord').textContent = `${status.wins ?? 0}/${status.draws ?? 0}/${status.losses ?? 0}`;
+  renderWeights(status.weights || []);
+  if (status.training) {
+    const t = status.training;
+    $('trainStatus').textContent = t.running
+      ? `Treinando\u2026 jogo ${t.games}/${t.target}${t.last ? ` \u00b7 \u00faltimo: ${t.last.result ?? ''}` : ''}`
+      : (t.error ? `Erro: ${t.error}` : 'Parado');
+    $('btnTrain').disabled = Boolean(t.running);
+    $('btnStopTrain').disabled = !t.running;
+  }
+}
+
+const WEIGHT_NAMES = ['Estrutura de pe\u00f5es', 'Pe\u00e3o isolado', 'Pe\u00e3o dobrado', 'Pe\u00e3o passado', 'Escudo do rei', 'Rei central', 'Mobilidade', 'Torre aberta', 'Par de bispos', 'Centro', 'Menores desenvolvidas', 'Avan\u00e7o de pe\u00f5es'];
+
+function renderWeights(weights) {
+  const box = $('weightsList');
+  if (!box) return;
+  box.innerHTML = weights.map((w, i) => {
+    const pct = Math.min(50, Math.abs(w) / 250 * 50);
+    const left = w >= 0 ? 50 : 50 - pct;
+    return `<div class="weight-row"><span>${WEIGHT_NAMES[i] || 'Peso ' + i}</span><div class="weight-track"><div class="weight-fill" style="left:${left}%;width:${pct}%"></div></div><span class="val">${Number(w).toFixed(1)}</span></div>`;
+  }).join('');
+}
+
+async function refreshStats() {
+  if (!state.serverOnline) return;
+  try { updateStats(await api.status()); } catch (e) { /* offline */ }
+}
+
+async function refreshEnginePanel() {
+  if (!state.serverOnline) return;
+  try { updateStats(await api.trainStatus()); } catch (e) { /* offline */ }
+}
+
+function renderPuzzles() {
+  const grid = $('puzzleGrid');
+  if (grid.dataset.rendered) return;
+  grid.dataset.rendered = '1';
+  grid.innerHTML = PUZZLES.map((p) => `
+    <div class="puzzle-card">
+      <h3>Puzzle ${p.id}: ${p.title}</h3>
+      <p>${p.hint}</p>
+      <code class="puzzle-fen">${p.fen}</code>
+      <button class="btn primary" data-fen="${p.fen}" data-id="${p.id}">Resolver</button>
+    </div>`).join('');
+  grid.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-fen]');
+    if (!btn) return;
+    const fen = btn.dataset.fen;
+    try {
+      const solved = JSON.parse(localStorage.getItem('xa_puzzles') || '[]');
+      if (solved.includes(Number(btn.dataset.id))) { toast('Puzzle j\u00e1 resolvido. Escolha outro!'); return; }
+    } catch (err) { /* ignora */ }
+    for (const b of document.querySelectorAll('.side-item[data-view]')) b.classList.toggle('active', b.dataset.view === 'play');
+    for (const v of document.querySelectorAll('.view')) v.classList.toggle('active', v.id === 'view-play');
+    state.game.loadPuzzle(fen);
+    state.game.puzzleId = Number(btn.dataset.id || 0);
+  });
+}
+
+// Carrega uma posicao de puzzle: jogador (brancas) procura o mate em um lance.
+Game.prototype.loadPuzzle = function loadPuzzle(fen) {
+  this.sessionId++;
+  this.engineRunning = false;
+  this.thinking = false;
+  this.moves = [];
+  this.over = false;
+  this.result = null;
+  this.thinking = false;
+  this.puzzleMode = true;
+  this.puzzleStartFen = fen;
+  this.puzzleSolution = null;
+  this.clockEnabled = false;
+  this.stopClock();
+  this.board.setOrientation('w');
+  this.playerColor = 'w';
+  this.engineColor = 'b';
+  this.extraFen = fen.trim();
+  this._stateKey = null;
+  this.selected = null;
+  this.puzzleStartFen = this.extraFen;
+  // A solucao e aceita por mate na posicao (qualquer lance que dê mate) em vez de um unico lance fixo.
+  this.puzzleSolution = null;
+  this.puzzleId = fen.id || 0;
+  this.clearHint();
+  $('modalResult').hidden = true;
+  toast('Puzzle carregado \u2014 encontre o mate em 1!');
+  this.renderAll();
+};
+
+window.__xa_renderPuzzles = renderPuzzles;
+
+async function boot() {
+  const sound = sharedSound;
+  await sound.preload();
+  state.sound = sound;
+  let core;
+  try {
+    core = await loadCore();
+  } catch (err) {
+    $('statusText').textContent = 'Erro ao carregar o n\u00facleo WASM';
+    console.error(err);
+    return;
+  }
+  state.core = core;
+  state.game = new Game(core, sound);
+  state.game.serverOnline = false;
+  // conquistas persistentes no navegador
+  try {
+    window.addEventListener('xa:achievement', (e) => {
+      const list = JSON.parse(localStorage.getItem('xa_achievements') || '[]');
+      if (!list.includes(e.detail)) { list.push(e.detail); localStorage.setItem('xa_achievements', JSON.stringify(list)); }
+    });
+  } catch (err) { /* ignora */ }
+  // sessao do jogo: tenta conectar ao servidor local
+  api.ping().then((ok) => {
+    state.serverOnline = ok;
+    const game = state.game;
+    if (game) game.serverOnline = ok;
+    $('engineTag').textContent = ok ? 'Rust WASM + Python' : 'Rust WASM (offline)';
+    if (ok) refreshStats();
+  });
+  setInterval(() => {
+    if (!state.serverOnline) return;
+    if (document.getElementById('view-engine').classList.contains('active')) refreshEnginePanel();
+  }, 3000);
+
+  $('btnTrain').addEventListener('click', async () => {
+    if (!state.serverOnline) { toast('Servidor Python n\u00e3o est\u00e1 rodando.'); return; }
+    const games = Math.max(1, Math.min(50, Number($('trainGames').value) || 5));
+    try {
+      const res = await api.startTraining(games);
+      toast(res.started ? `Treino iniciado: ${games} partidas` : 'Treino j\u00e1 est\u00e1 em andamento');
+      refreshEnginePanel();
+    } catch (e) { toast('N\u00e3o foi poss\u00edvel iniciar o treino'); }
+  });
+  $('btnStopTrain').addEventListener('click', async () => {
+    try { await api.stopTraining(); toast('Parando\u2026'); refreshEnginePanel(); } catch (e) { toast('Falha ao parar'); }
+  });
+
+  window.__xa = state; // util para testes automatizados
+  window.__xa_refreshPuzzles = renderPuzzles;
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+else boot();

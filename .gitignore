@@ -11,3 +11,18 @@ logs/*.jsonl
 # Sistema
 Thumbs.db
 desktop.ini
+
+# Fontes/estilos que funcionam sem o Rust instalado (a UI usa o .wasm)
+!engines/rust/xadrezia_core.dll
+
+# Saidas de build dos motores nativos
+engines/rust/target/
+engines/rust/*.pdb
+engines/rust/*.wasm
+engines/cs/**/bin/
+engines/cs/**/obj/
+engines/cpp/*.obj
+engines/cpp/*.exe
+engines/cpp/*.pdb
+engines/cpp/*.ilk
+*.pth

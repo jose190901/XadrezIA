@@ -1,0 +1,52 @@
+// Cliente da API local (Python). Degrada com elegancia quando offline.
+const BASE = '';
+
+async function req(path, opts) {
+  const res = await fetch(BASE + path, opts);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+function post(path, body) {
+  return req(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+}
+
+export async function ping() {
+  try { const r = await req('/api/ping'); return Boolean(r && r.ok); } catch { return false; }
+}
+
+export async function status() {
+  try { return await req('/api/status'); } catch { return null; }
+}
+
+export async function engineMove(fen, label) {
+  try { return await post('/api/move', { fen, label }); } catch { return null; }
+}
+
+export async function reportMove(payload) {
+  try { return await post('/api/move', payload); } catch { return null; }
+}
+
+export async function gameEnd(moves, engineColor, result) {
+  try { return await post('/api/game/end', { moves, engine_color: engineColor, result }); } catch { return null; }
+}
+
+export async function startTraining(games) {
+  try { return await post('/api/train/start', { games }); } catch { return { started: false, reason: 'offline' }; }
+}
+
+export async function stopTraining() {
+  try { return await post('/api/train/stop', {}); } catch { return null; }
+}
+
+export async function trainStatus() {
+  try { return await req('/api/train/status'); } catch { return null; }
+}
+
+export async function benchmark(games) {
+  try { return await post('/api/benchmark', { games }); } catch { return null; }
+}

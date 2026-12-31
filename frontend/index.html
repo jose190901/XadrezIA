@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xadrez IA — Jogue contra uma IA que aprende</title>
+<link rel="stylesheet" href="src/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23779556'/%3E%3Ctext x='16' y='23' font-size='20' text-anchor='middle' fill='white'%3E%E2%99%9E%3C/text%3E%3C/svg%3E">
+</head>
+<body>
+<div class="app" id="app">
+
+  <!-- ===== Barra lateral (estilo chess.com) ===== -->
+  <aside class="sidebar" aria-label="Navegação">
+    <a class="brand" href="#" aria-label="Xadrez IA">
+      <span class="brand-mark" aria-hidden="true">♞</span>
+      <span class="brand-name">Xadrez<em>IA</em></span>
+    </a>
+    <nav class="side-nav">
+      <button class="side-item active" data-view="play" title="Jogar"><span class="ico" aria-hidden="true">♟</span><span>Jogar</span></button>
+      <button class="side-item" data-view="puzzles" title="Puzzles"><span class="ico" aria-hidden="true">♞</span><span>Puzzles</span></button>
+      <button class="side-item" data-view="learn" title="Aprender"><span class="ico" aria-hidden="true">♜</span><span>Aprender</span></button>
+      <button class="side-item" data-view="engine" title="Motor e treino"><span class="ico" aria-hidden="true">♛</span><span>Motor</span></button>
+    </nav>
+    <div class="side-foot">
+      <button class="side-item" id="btnSettings" title="Configurações"><span class="ico" aria-hidden="true">⚙</span><span>Config.</span></button>
+      <div class="side-user" title="Você joga localmente, sem conta"><span class="avatar">V</span><span>Convidado</span></div>
+    </div>
+  </aside>
+
+  <!-- ===== Conteúdo principal ===== -->
+  <main class="main">
+
+    <!-- JOGAR -->
+    <section class="view active" id="view-play">
+      <div class="play-wrap">
+        <!-- Coluna do tabuleiro -->
+        <div class="board-area">
+          <div class="player-card top" id="playerTop">
+            <span class="avatar ai-avatar" aria-hidden="true">♛</span>
+            <div class="player-meta">
+              <strong class="player-name">Xadrez IA</strong>
+              <span class="player-rating" id="aiRating">Motor autodidata</span>
+            </div>
+            <span class="clock" id="clockTop" data-side="b">10:00</span>
+          </div>
+
+          <div class="board-shell">
+            <div class="eval-bar" id="evalBar" role="meter" aria-label="Avaliação da posição" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+              <div class="eval-fill" id="evalFill"></div>
+              <span class="eval-badge" id="evalBadge">0.0</span>
+            </div>
+            <div class="board-column">
+              <div class="ranks" id="ranks" aria-hidden="true"></div>
+              <div class="board-wrap">
+                <div class="board" id="board" role="grid" aria-label="Tabuleiro de xadrez" tabindex="0"></div>
+                <div class="board-overlay" id="boardOverlay" hidden></div>
+                <div class="promo" id="promo" hidden></div>
+              </div>
+              <div class="files" id="files" aria-hidden="true"></div>
+            </div>
+          </div>
+
+          <div class="player-card bottom" id="playerBottom">
+            <span class="avatar me-avatar" aria-hidden="true">V</span>
+            <div class="player-meta">
+              <strong class="player-name">Você</strong>
+              <span class="player-rating" id="youRating">Partida casual</span>
+            </div>
+            <span class="clock" id="clockBottom" data-side="w">10:00</span>
+          </div>
+        </div>
+
+        <!-- Coluna do painel -->
+        <div class="panel">
+          <div class="panel-head">
+            <h1 id="gameTitle">Partida rápida</h1>
+            <div class="panel-head-actions">
+              <button class="icon-btn" id="btnFlip" title="Girar tabuleiro" aria-label="Girar tabuleiro">⇅</button>
+              <button class="icon-btn" id="btnSound" title="Som ligado/desligado" aria-label="Alternar som" aria-pressed="false"><img class="ico-img" src="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27 fill=%27none%27 stroke=%27%23ffffff%27 stroke-width=%272%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27%3E%3Cpath d=%27M11 5 6 9H2v6h4l5 4V5z%27 fill=%27%23ffffff%27 stroke=%27%23ffffff%27/%3E%3Cpath class=%27wave%27 d=%27M15.5 8.5a5 5 0 0 1 0 7%27/%3E%3Cpath class=%27wave%27 d=%27M19 5a10 10 0 0 1 0 14%27/%3E%3C/svg%3E" alt="" width="20" height="20"></button>
+            </div>
+          </div>
+
+          <div class="status-line" id="statusLine" role="status" aria-live="polite">
+            <span class="dot" id="turnDot"></span><span id="statusText">Sua vez — brancas</span>
+            <span class="spinner" id="thinkSpinner" hidden aria-hidden="true"></span>
+          </div>
+
+          <div class="moves-box">
+            <div class="moves-head"><span>Lances</span><span class="moves-engine" id="engineTag">Rust + Python</span></div>
+            <div class="moves-list" id="movesList" aria-label="Histórico de lances"></div>
+          </div>
+
+          <div class="controls">
+            <button class="btn primary" id="btnNew">Novo jogo</button>
+            <button class="btn" id="btnHint">Dica</button>
+            <button class="btn" id="btnUndo">Voltar</button>
+            <button class="btn" id="btnResign">Desistir</button>
+          </div>
+
+          <div class="opponent-box">
+            <label class="lbl" for="levelSelect">Nível da IA</label>
+            <div class="segmented" id="levelSelect" role="radiogroup" aria-label="Nível da IA">
+              <button data-level="random" class="active" role="radio" aria-checked="true">Iniciante</button>
+              <button data-level="novice" role="radio" aria-checked="false">Aprendiz</button>
+              <button data-level="club" role="radio" aria-checked="false">Clube</button>
+              <button data-level="expert" role="radio" aria-checked="false">Expert</button>
+              <button data-level="master" role="radio" aria-checked="false">Mestre</button>
+            </div>
+            <label class="lbl" for="sideSelect">Cor</label>
+            <div class="segmented" id="sideSelect" role="radiogroup" aria-label="Escolher cor">
+              <button data-side="w" class="active" role="radio" aria-checked="true">Brancas</button>
+              <button data-side="b" role="radio" aria-checked="false">Pretas</button>
+              <button data-side="r" role="radio" aria-checked="false">Aleatórias</button>
+            </div>
+          </div>
+
+          <div class="stats-row">
+            <div><span>Nível da IA</span><strong id="statLevel">1</strong></div>
+            <div><span>Progresso</span><strong id="statProgress">0%</strong></div>
+            <div><span>Partidas</span><strong id="statGames">0</strong></div>
+          </div>
+          <div class="progress-bar" aria-hidden="true"><div class="progress-fill" id="statProgressFill"></div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PUZZLES -->
+    <section class="view" id="view-puzzles">
+      <div class="card-page">
+        <h2>Puzzles</h2>
+        <p class="muted">Mate em um lance. Encontre a jogada que decide a partida.</p>
+        <div class="puzzle-grid" id="puzzleGrid"></div>
+      </div>
+    </section>
+
+    <!-- APRENDER -->
+    <section class="view" id="view-learn">
+      <div class="card-page">
+        <h2>Como jogar</h2>
+        <p class="muted">Tudo funciona offline: tabuleiro, regras e IA rodam no seu computador.</p>
+        <div class="learn-grid">
+          <div class="learn-card"><h3>Jogar</h3><p>Clique em uma peça e depois na casa de destino, ou arraste-a. Cliques em casas ilegais são ignorados com aviso sonoro. Use <b>Dica</b> para ver um lance sugerido e <b>Voltar</b> para desfazer seu último lance.</p></div>
+          <div class="learn-card"><h3>IA que evolui</h3><p>A IA aprende com cada partida que você termina (vitória, derrota ou empate) e também treina contra si mesma com TD(λ). O nível sobe conforme os pesos são atualizados.</p></div>
+          <div class="learn-card"><h3>Promoção e roque</h3><p>Peões que chegam à última fileira abrem o seletor de promoção (Dama, Torre, Bispo, Cavalo). O roque é feito arrastando o rei duas casas.</p></div>
+          <div class="learn-card"><h3>Atalhos</h3><p><kbd>N</kbd> novo jogo · <kbd>F</kbd> girar tabuleiro · <kbd>H</kbd> dica · <kbd>Z</kbd> voltar · <kbd>R</kbd> desistir</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- MOTOR -->
+    <section class="view" id="view-engine">
+      <div class="card-page">
+        <h2>Motor e treinamento</h2>
+        <p class="muted">O Xadrez IA é um projeto multi-linguagem: núcleo em <b>Rust</b> (regras + busca), interface em <b>HTML/CSS/JavaScript</b>, servidor e IA autodidata em <b>Python</b>, benchmark em <b>C++</b> e o mesmo modelo portado em <b>C#</b>.</p>
+        <div class="stats-grid">
+          <div class="stat-card"><span>Nível</span><strong id="engLevel">—</strong></div>
+          <div class="stat-card"><span>Atualizações</span><strong id="engUpdates">—</strong></div>
+          <div class="stat-card"><span>Partidas</span><strong id="engGames">—</strong></div>
+          <div class="stat-card"><span>V / E / D</span><strong id="engRecord">—</strong></div>
+        </div>
+        <div class="panel-box">
+          <h3>Pesos aprendidos</h3>
+          <div class="weights" id="weightsList"></div>
+        </div>
+        <div class="panel-box">
+          <h3>Treinar contra si mesma</h3>
+          <p class="muted">O self-play joga partidas completas em segundo plano e atualiza o modelo.</p>
+          <div class="train-row">
+            <label for="trainGames">Partidas:</label>
+            <input type="number" id="trainGames" min="1" max="50" value="5">
+            <button class="btn primary" id="btnTrain">Treinar agora</button>
+            <button class="btn" id="btnStopTrain">Parar</button>
+          </div>
+          <div class="train-status" id="trainStatus" role="status">Parado</div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Overlays -->
+<div class="modal" id="modalResult" hidden role="dialog" aria-modal="true" aria-labelledby="resultTitle">
+  <div class="modal-card result-card">
+    <div class="result-badge" id="resultBadge">♔</div>
+    <h2 id="resultTitle">Fim de jogo</h2>
+    <p id="resultText"></p>
+    <div class="modal-actions">
+      <button class="btn primary" id="btnRematch">Jogar novamente</button>
+      <button class="btn" id="btnCloseResult">Ver tabuleiro</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="modalNew" hidden role="dialog" aria-modal="true" aria-labelledby="newTitle">
+  <div class="modal-card">
+    <h2 id="newTitle">Novo jogo</h2>
+    <p class="muted">Escolha como quer começar.</p>
+    <div class="new-opts">
+      <div class="opt-block">
+        <span class="opt-title">Nível da IA</span>
+        <div class="segmented" id="modalLevel" role="radiogroup" aria-label="Nível da IA no novo jogo">
+          <button type="button" data-level="random" class="active" role="radio" aria-checked="true">Iniciante</button>
+          <button type="button" data-level="novice" role="radio" aria-checked="false">Aprendiz</button>
+          <button type="button" data-level="club" role="radio" aria-checked="false">Clube</button>
+          <button type="button" data-level="expert" role="radio" aria-checked="false">Expert</button>
+          <button type="button" data-level="master" role="radio" aria-checked="false">Mestre</button>
+        </div>
+      </div>
+      <label class="opt-row"><input type="checkbox" id="optFlip"> Girar o tabuleiro (jogar de pretas)</label>
+      <label class="opt-row"><input type="checkbox" id="optClock" checked> Relógio de 10 minutos</label>
+    </div>
+    <div class="modal-actions">
+      <button class="btn primary" id="btnStart">Começar</button>
+      <button class="btn" id="btnCancelNew">Cancelar</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="modalSettings" hidden role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+  <div class="modal-card">
+    <h2 id="settingsTitle">Configurações</h2>
+    <div class="new-opts">
+      <label class="opt-row"><input type="checkbox" id="setSound" checked> Sons do tabuleiro</label>
+      <label class="opt-row"><input type="checkbox" id="setDots" checked> Mostrar lances legais</label>
+      <label class="opt-row"><input type="checkbox" id="setEval" checked> Barra de avaliação</label>
+    </div>
+    <div class="modal-actions">
+      <button class="btn primary" id="btnSaveSettings">Salvar</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script type="module" src="src/main.js"></script>
+</body>
+</html>

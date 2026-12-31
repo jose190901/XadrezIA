@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Arquivos de execucao (gerados ao rodar o jogo/treino)
+memory/train.lock
+memory/*.tmp
+logs/*.log
+logs/*.jsonl
+
+# Sistema
+Thumbs.db
+desktop.ini

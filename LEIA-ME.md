@@ -61,6 +61,26 @@ python -m engine.launcher           :: abre a janela Tkinter antiga
 python -m server.app --no-browser   :: só o servidor, abra http://127.0.0.1:8765/ no navegador
 ```
 
+## Novidades da versao 3.0 (Stockfish)
+
+- **Pecas do tamanho do tabuleiro**: arte Neo recortada e ampliada para preencher quase toda a casa.
+- **Marcacoes**: so o ultimo lance fica destacado (como no chess.com); pontos de lances possiveis, selecao e xeque foram removidos do tabuleiro.
+- **Barra de vantagem opcional**: Configuracoes > "Mostrar barra de avaliacao" liga/desliga a barra.
+- **Avaliacao em tempo real**: Configuracoes > "Avaliacao em tempo real (Stockfish)" — o badge de vantagem passa a ser calculado pelo Stockfish 19 (profundidade 12) a cada lance; o botao de dica tambem usa o Stockfish.
+- **Analise pos-partida**: ao terminar cada partida, o Stockfish analisa todos os lances e mostra precisao, rating estimado, grafico de avaliacao no modal e marca cada lance (Otimo, Excelente, Bom, Imprecisao, Erro, Erro grave).
+- **Progresso e linha do tempo de rating**: aba "Progresso" com rating atual, melhor, partidas analisadas, V/E/D e um grafico SVG do rating ao longo do tempo (100+ partidas). Os dados ficam em `memory/rating.json` (fora do git).
+- **API**: `/api/eval`, `/api/analyze`, `/api/rating` (GET/POST); `/api/ping` informa se o Stockfish esta disponivel.
+
+### Stockfish
+
+O executavel (~80 MB) nao vai para o GitHub (limite de 100 MB por arquivo). Para reinstalar em outra maquina:
+
+```
+powershell -ExecutionPolicy Bypass -File tools\baixar_stockfish.ps1
+```
+
+Ele baixa o Stockfish 19 oficial para `engines\stockfish`. Licenca GPLv3: os textos `Copying.txt`, `AUTHORS` e `README.md` ficam versionados. Sem o executavel o jogo continua funcionando com a IA Rust (WASM/local) e o aprendizado proprio.
+
 ## Testes
 
 ```
@@ -69,3 +89,5 @@ python tests\test_engine.py
 ```
 
 10 verificações (avaliação, material, mate em 1, lances legais, aprendizado, níveis, persistência, controlador, recarga entre processos, busca com tempo esgotado). Também há `cargo test --release` em `engines\rust`.
+
+Com o Stockfish instalado, rode tambem `python tests\test_stockfish.py`: 7 verificacoes (classificacao de lances, probabilidade de vitoria, precisao, estimativa de rating e analise de uma partida com Stockfish).

@@ -26,3 +26,14 @@ engines/cpp/*.exe
 engines/cpp/*.pdb
 engines/cpp/*.ilk
 *.pth
+
+# Stockfish 19 (GPLv3, ~100 MB): nao cabe no GitHub, baixe com tools\baixar_stockfish.ps1
+engines/stockfish/*.exe
+engines/stockfish/*.zip
+engines/stockfish/*.tar
+engines/stockfish/*.nnue
+!engines/stockfish/Copying.txt
+
+# Historico de rating gerado em partidas reais
+memory/rating.json
+memory/rating.json.tmp

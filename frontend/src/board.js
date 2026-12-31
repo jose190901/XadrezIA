@@ -122,7 +122,7 @@ export class BoardView {
 
   clearHighlights() {
     for (const cell of this.squares.values()) {
-      cell.classList.remove('selected');
+      cell.classList.remove('selected', 'last', 'check', 'hint');
       const marker = cell.querySelector('.marker');
       if (marker) { marker.className = 'marker'; marker.innerHTML = ''; }
     }
@@ -133,26 +133,18 @@ export class BoardView {
     this.squares.get(to)?.classList.add('last');
   }
 
-  setCheck(sq) { if (sq) this.squares.get(sq)?.classList.add('check'); }
-
-  setSelected(sq) { if (sq) this.squares.get(sq)?.classList.add('selected'); }
-
-  setMoves(from, moves, board) {
-    for (const mv of moves) {
-      const to = mv.slice(2, 4);
-      const cell = this.squares.get(to);
-      if (!cell) continue;
-      const marker = cell.querySelector('.marker');
-      if (!marker) continue;
-      if (board[to]) { marker.className = 'marker ring'; }
-      else { marker.className = 'marker dot'; }
-    }
+  setShowEval(show) {
+    const bar = document.querySelector('.board-shell');
+    if (bar) bar.classList.toggle('no-eval', !show);
+    const ev = document.getElementById('evalBar');
+    if (ev) ev.hidden = !show;
   }
 
-  setHint(from, to) {
-    this.squares.get(from)?.classList.add('hint');
-    this.squares.get(to)?.classList.add('hint');
-  }
+  // O tabuleiro nao exibe marcacoes (bolinhas, selecao, xeque, dica): apenas o ultimo lance.
+  setCheck() {}
+  setSelected() {}
+  setMoves() {}
+  setHint() {}
 
   squareFromPoint(clientX, clientY) {
     const rect = this.el.getBoundingClientRect();

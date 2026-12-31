@@ -36,8 +36,18 @@ class Game {
     this.timer = null;
     this.lastTick = 0;
     this.clockEnabled = true;
-    this.showDots = true;
-    this.showEval = true;
+    // Preferencias (persistidas no navegador). Marcacoes do tabuleiro foram removidas:
+    // apenas o ultimo lance fica destacado.
+    let prefs = {};
+    try { prefs = JSON.parse(localStorage.getItem('xa_prefs') || '{}') || {}; } catch (_) { prefs = {}; }
+    this.showEval = prefs.showEval !== false;
+    this.realtimeEval = prefs.realtimeEval !== false;
+    if (prefs.sound === false) this.sound.enabled = false;
+    this.showDots = false;
+    this._evalToken = 0;
+    this.userRating = 1200;
+    this.lastReview = null;
+    this._fsWatcher = null;
     this.history = [];          // snapshots para "voltar"
     this.sessionId = 0;
 
@@ -78,6 +88,15 @@ class Game {
     this.refreshStatus();
     this.stopClock();
     $('modalResult').hidden = true;
+    this.lastReview = null;
+    const rv = $('resultReview');
+    if (rv) { rv.hidden = true; rv.innerHTML = ''; }
+    const ri = $('reviewInline');
+    if (ri) ri.hidden = true;
+    const rcard = document.querySelector('#modalResult .result-card');
+    if (rcard) rcard.classList.remove('wide');
+    this.applySettings();
+    this.renderSoundIcon();
     this.renderAll();
     if (this.clockEnabled) this.startClock();
     // se a IA e branca, ela comeca
@@ -385,16 +404,16 @@ class Game {
     });
     $('btnSettings').addEventListener('click', () => {
       $('setSound').checked = this.sound.enabled;
-      $('setDots').checked = this.showDots;
       $('setEval').checked = this.showEval;
+      if ($('setRealtimeEval')) $('setRealtimeEval').checked = this.realtimeEval;
       this.showModal('modalSettings');
     });
     $('btnSaveSettings').addEventListener('click', () => {
       this.sound.enabled = $('setSound').checked;
-      this.showDots = $('setDots').checked;
       this.showEval = $('setEval').checked;
-      this.renderSoundIcon();
-      $('evalBar').style.opacity = this.showEval ? '1' : '0';
+      if ($('setRealtimeEval')) this.realtimeEval = $('setRealtimeEval').checked;
+      try { localStorage.setItem('xa_prefs', JSON.stringify({ sound: this.sound.enabled, showEval: this.showEval, realtimeEval: this.realtimeEval })); } catch (_) { /* ignora */ }
+      this.applySettings();
       $('modalSettings').hidden = true;
       this.renderAll();
     });
@@ -440,6 +459,7 @@ class Game {
         for (const v of document.querySelectorAll('.view')) v.classList.toggle('active', v.id === `view-${btn.dataset.view}`);
         if (btn.dataset.view === 'puzzles' && window.__xa_refreshPuzzles) window.__xa_refreshPuzzles();
         if (btn.dataset.view === 'engine') refreshEnginePanel();
+        if (btn.dataset.view === 'progress') refreshProgress();
       });
     }
   }
@@ -518,8 +538,6 @@ class Game {
         this.selected = sq;
         this.board.clearHighlights();
         this.board.setLastMove(...this.lastMoveSquares());
-        this.board.setSelected(sq);
-        if (this.showDots) this.board.setMoves(sq, legal, this.parseBoard(st.fen));
         drag = { from: sq, x: e.clientX, y: e.clientY, moved: false };
         try { el.setPointerCapture?.(e.pointerId); } catch (_) { /* sintetico */ }
       } else if (this.selected) {
@@ -542,8 +560,6 @@ class Game {
         // clique simples: selecao ja feita no pointerdown; reaplica marcas
         this.board.clearHighlights();
         this.board.setLastMove(...this.lastMoveSquares());
-        this.board.setSelected(from);
-        if (this.showDots) this.board.setMoves(from, this.legalFrom(from), this.parseBoard(this.state.fen));
         return;
       }
       const to = this.board.squareFromPoint(e.clientX, e.clientY);
@@ -553,8 +569,6 @@ class Game {
       } else {
         this.board.clearHighlights();
         this.board.setLastMove(...this.lastMoveSquares());
-        this.board.setSelected(from);
-        if (this.showDots) this.board.setMoves(from, this.legalFrom(from), this.parseBoard(this.state.fen));
       }
     };
 
@@ -656,23 +670,66 @@ class Game {
     this.board.render(cap);
     this.board.clearHighlights();
     this.board.setLastMove(...this.lastMoveSquares());
-    // destaque de selecao e lances legais
-    if (this.selected && !this.over) {
-      this.board.setSelected(this.selected);
-      if (this.showDots) this.board.setMoves(this.selected, this.legalFrom(this.selected), cap);
-    }
-    // xeque: rei do lado a jogar
-    if (st.check && !st.mate) {
-      for (const [sq, piece] of Object.entries(cap)) {
-        if (piece === st.turn + 'k') this.board.setCheck(sq);
-      }
-    }
-    // dica
-    if (this.hintMove) this.board.setHint(this.hintMove.slice(0, 2), this.hintMove.slice(2, 4));
+    // Sem marcacoes no tabuleiro: nada de bolinhas, selecao, xeque ou dica pintados.
+    this.applySettings();
     this.renderMoves();
     this.renderEval(st);
     this.refreshStatus();
     this.updatePlayerCards();
+  }
+
+  // aplica preferencias visiveis (barra de vantagem etc.)
+  applySettings() {
+    const shell = document.querySelector('.board-shell');
+    if (shell) shell.classList.toggle('no-eval', !this.showEval);
+    this.board.setShowEval(this.showEval);
+  }
+
+  // Atualiza a barra de vantagem: Stockfish em tempo real (se ligado) ou avaliacao rapida do WASM.
+  renderEval(st) {
+    const token = ++this._evalToken;
+    if (!this.showEval) {
+      this.paintEval(null);
+      return;
+    }
+    const useRealtime = this.realtimeEval && this.serverOnline;
+    // pinta imediatamente com a avaliacao rapida local
+    const e = this.core.evalFen(st.fen);
+    const cpFast = e ? Math.max(-1000, Math.min(1000, e.score || 0)) : 0;
+    this.paintEval({ cp: cpFast, mate: null, depth: 0, engine: 'WASM' });
+    if (!useRealtime) return;
+    api.evalPos(st.fen, { depth: 12 }).then((res) => {
+      if (token !== this._evalToken) return; // posicao mudou
+      if (!res || !res.ok) return;
+      this.paintEval({ cp: res.cp, mate: res.mate, depth: res.depth, engine: res.engine });
+    });
+  }
+
+  paintEval(info) {
+    const fill = $('evalFill');
+    const badge = $('evalBadge');
+    if (!fill || !badge) return;
+    let pct = 50;
+    let label = '0.0';
+    if (info) {
+      if (info.mate != null) {
+        // mate a favor das brancas (info.mate positivo) ou das pretas (negativo)
+        pct = info.mate > 0 ? 100 : 0;
+        label = (info.mate > 0 ? '+' : '-') + 'M' + Math.abs(info.mate);
+      } else {
+        pct = info.whiteWinPct != null ? info.whiteWinPct : 100 / (1 + Math.pow(10, -info.cp / 360));
+        const pawns = info.cp / 100;
+        label = (pawns > 0 ? '+' : '') + pawns.toFixed(1);
+      }
+    }
+    pct = Math.max(2, Math.min(98, pct));
+    fill.style.transform = `scaleY(${(pct / 100).toFixed(3)})`;
+    const bar = $('evalBar');
+    bar.setAttribute('aria-valuenow', String(Math.round(pct)));
+    bar.title = info && info.engine ? `Avaliacao (${info.engine}${info.depth ? ' d' + info.depth : ''})` : 'Avaliacao';
+    badge.textContent = label;
+    badge.style.color = pct > 55 ? '#1c1b19' : '#e8e7e5';
+    badge.style.background = pct > 55 ? 'rgba(255,255,255,.6)' : 'rgba(0,0,0,.45)';
   }
 
   renderMoves() {
@@ -688,7 +745,15 @@ class Game {
       const b = i + 1 < this.moves.length ? this.san(i + 1) : '';
       const latest = i + 2 >= this.moves.length ? 'latest' : '';
       const latestB = i + 1 === this.moves.length - 1 ? 'latest' : '';
-      parts.push(`<div class="moves-row"><span class="num">${n}.</span><span class="mv ${latest}">${w}</span><span class="mv ${latestB}">${b}</span></div>`);
+      const rv = this.lastReview && this.lastReview.moves ? this.lastReview.moves : null;
+      const mark = (idx) => {
+        if (!rv || !rv[idx]) return '';
+        const k = rv[idx].kind;
+        if (!k || k === 'forced') return '';
+        const KINDS = { best: 'Ótimo', excellent: 'Excelente', good: 'Bom', inaccuracy: 'Imprecisão', mistake: 'Erro', blunder: 'Erro grave' };
+        return `<i class="rv-dot k-${k}" title="${KINDS[k] || k}"></i>`;
+      };
+      parts.push(`<div class="moves-row"><span class="num">${n}.</span><span class="mv ${latest}">${esc(w)}${mark(i)}</span><span class="mv ${latestB}">${esc(b)}${mark(i + 1)}</span></div>`);
     }
     list.innerHTML = parts.join('');
     list.scrollTop = list.scrollHeight;
@@ -730,20 +795,6 @@ class Game {
       if (after.check) san += after.mate ? '#' : '+';
       return san;
     } catch { return uci; }
-  }
-
-  renderEval(st) {
-    const e = this.core.evalFen(st.fen);
-    const cp = e ? Math.max(-1000, Math.min(1000, e.score || 0)) : 0;
-    // probabilidade sigmoide: 0..100 para as brancas
-    const pct = 100 / (1 + Math.exp(-cp / 300));
-    const fill = $('evalFill');
-    fill.style.transform = `scaleY(${(pct / 100).toFixed(3)})`;
-    $('evalBar').setAttribute('aria-valuenow', String(Math.round(pct)));
-    const badge = $('evalBadge');
-    badge.textContent = (cp / 100).toFixed(1);
-    badge.style.color = pct > 55 ? '#1c1b19' : '#e8e7e5';
-    badge.style.background = pct > 55 ? 'rgba(255,255,255,.6)' : 'rgba(0,0,0,.45)';
   }
 
   refreshStatus() {
@@ -912,7 +963,81 @@ class Game {
     badge.style.color = winner === 'Empate' ? '#d3d1cc' : this.result.playerWon ? '#81b64c' : '#d9544d';
     $('resultTitle').textContent = this.result.title;
     $('resultText').textContent = this.result.text;
+    const rcard = document.querySelector('#modalResult .result-card');
+    if (rcard) rcard.classList.add('wide');
+    const rv = $('resultReview');
+    if (rv) { rv.hidden = true; rv.innerHTML = ''; }
     $('modalResult').hidden = false;
+    this.analyzeFinishedGame();
+  }
+
+  // Envia a partida ao Stockfish para analise lance a lance e registra o rating estimado.
+  async analyzeFinishedGame() {
+    if (this.puzzleMode || !this.serverOnline) return;
+    const moves = this.moves.slice();
+    if (!moves.length) return;
+    const startFen = this.extraFen || START_FEN;
+    const session = this.sessionId;
+    const playerColor = this.playerColor;
+    const rv = $('resultReview');
+    if (rv) { rv.hidden = false; rv.innerHTML = '<div class="review-head"><h3>Análise do Stockfish</h3><span class="review-engine">Stockfish</span></div><div class="review-status">Analisando lance a lance…</div>'; }
+    const res = await api.analyzeGame(startFen, moves, 12);
+    if (session !== this.sessionId) return; // jogador iniciou outra partida
+    if (!res || !res.ok) {
+      if (rv) rv.innerHTML = '<div class="review-head"><h3>Análise do Stockfish</h3></div><div class="review-status">Análise indisponível offline.</div>';
+      return;
+    }
+    this.lastReview = res;
+    this.renderReview(res, playerColor);
+    // registra o rating estimado do jogador no historico
+    const side = playerColor === 'w' ? 'w' : 'b';
+    const rating = res.estimated ? res.estimated[side] : null;
+    const acc = res.accuracy ? res.accuracy[side] : 0;
+    const counts = (res.counts && res.counts[side]) || {};
+    if (rating != null) {
+      this.userRating = rating;
+      const entry = {
+        id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        rating: Math.round(rating * 10) / 10,
+        accuracy: acc,
+        result: this.result ? (this.result.winner === 'Empate' ? 'draw' : this.result.playerWon ? 'win' : 'loss') : 'draw',
+        level: this.level,
+        moves: moves.length,
+        engine: res.engine || 'Stockfish',
+        blunders: counts.blunder || 0,
+        mistakes: counts.mistake || 0,
+        inaccuracies: counts.inaccuracy || 0,
+      };
+      await api.recordRating(entry);
+      refreshProgress();
+    }
+  }
+
+  renderReview(res, playerColor) {
+    const rv = $('resultReview');
+    if (!rv) return;
+    const side = playerColor === 'w' ? 'w' : 'b';
+    const KINDS = { best: ['Ótimo', '#81b64c'], excellent: ['Excelente', '#5fa5d9'], good: ['Bom', '#a8b3a0'], inaccuracy: ['Imprecisão', '#f0b429'], mistake: ['Erro', '#e07a2f'], blunder: ['Erro grave', '#d9544d'] };
+    const accW = res.accuracy ? res.accuracy.w : 0;
+    const accB = res.accuracy ? res.accuracy.b : 0;
+    const estW = res.estimated ? res.estimated.w : 0;
+    const estB = res.estimated ? res.estimated.b : 0;
+    const accPlayer = side === 'w' ? accW : accB;
+    const estPlayer = side === 'w' ? estW : estB;
+    const c = res.counts ? res.counts[side] || {} : {};
+    const items = res.moves || [];
+    const parts = [];
+    parts.push(`<div class="review-head"><h3>Análise do Stockfish</h3><span class="review-engine">${esc(res.engine || 'Stockfish')}</span></div>`);
+    parts.push(`<div class="review-side">
+      <div class="review-card"><span>Precisão (você)</span><strong>${accPlayer.toFixed(1)}%</strong><small>Rating estimado ${Math.round(estPlayer)}</small></div>
+      <div class="review-card"><span>Adversário</span><strong>${(side === 'w' ? accB : accW).toFixed(1)}%</strong><small>Rating estimado ${Math.round(side === 'w' ? estB : estW)}</small></div>
+    </div>`);
+    parts.push(`<div class="review-counts">${['best','excellent','good','inaccuracy','mistake','blunder'].map((k) => `<span><i class="k-${k}"></i>${KINDS[k][0]}: ${c[k] || 0}</span>`).join('')}</div>`);
+    parts.push(reviewGraphSvg(res));
+    parts.push(`<div class="review-list" id="reviewList">${reviewRowsHtml(res)}</div>`);
+    rv.innerHTML = parts.join('');
+    // pinta a lista de lances do painel com as classificacoes
+    this.renderMoves();
   }
 
   async reportGame() {
@@ -972,11 +1097,18 @@ class Game {
     if (this.over || this.thinking) return;
     const st = this.state;
     if (st.turn !== this.playerColor) { toast('Espere a IA jogar.'); return; }
-    const res = this.core.search(st.fen, 'club', 600);
-    if (res && res.move) {
-      this.hintMove = res.move;
-      this.renderAll();
-      toast(`Dica: ${this.sanPreview(res.move)}`);
+    let move = null;
+    if (this.serverOnline && this.realtimeEval) {
+      const r = await api.evalPos(st.fen, { depth: 14 });
+      if (r && r.ok && r.best && st.moves.includes(r.best)) move = r.best;
+    }
+    if (!move) {
+      const res = this.core.search(st.fen, 'club', 600);
+      if (res && res.move) move = res.move;
+    }
+    if (move) {
+      this.hintMove = move;
+      toast(`Dica: ${this.sanPreview(move)}`);
       this.sound.play('move-self');
     }
   }
@@ -992,6 +1124,153 @@ class Game {
     return piece[1].toUpperCase() + (target ? 'x' : '') + to;
   }
 }
+
+function esc(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+// Grafico de avaliacao (linha) da partida analisada: eixo y = vantagem das brancas (-1..1 em probabilidade).
+function reviewGraphSvg(res) {
+  const evals = res.evals || [];
+  const pts = []; // 0 = posicao inicial -> n = apos cada lance
+  const startCp = res.startFen === START_FEN ? 0.5 : 0.5;
+  pts.push(startCp);
+  for (const e of evals) {
+    let p;
+    if (e != null && Math.abs(e) >= 90) p = e > 0 ? 1 : 0;
+    else p = 100 / (1 + Math.exp(-(e || 0) / 3)); // eval em peoes -> % brancas
+    pts.push(Math.max(0, Math.min(100, p)) / 100);
+  }
+  const W = 520, H = 84, pad = 4;
+  const n = pts.length;
+  const x = (i) => pad + (n <= 1 ? 0 : (i / (n - 1)) * (W - 2 * pad));
+  const y = (p) => pad + (1 - p) * (H - 2 * pad);
+  const line = pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p).toFixed(1)}`).join(' ');
+  const area = `${line} L${x(n - 1).toFixed(1)},${H - pad} L${x(0).toFixed(1)},${H - pad} Z`;
+  const mid = y(0.5);
+  let circles = '';
+  const items = res.moves || [];
+  for (let i = 0; i < items.length; i++) {
+    const k = items[i].kind;
+    if (k === 'blunder' || k === 'mistake' || k === 'inaccuracy') {
+      const col = k === 'blunder' ? '#d9544d' : k === 'mistake' ? '#e07a2f' : '#f0b429';
+      circles += `<circle cx="${x(i + 1).toFixed(1)}" cy="${y(pts[i + 1]).toFixed(1)}" r="3.2" fill="${col}"/>`;
+    }
+  }
+  return `<svg class="review-graph" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Grafico de avaliacao da partida">
+    <rect x="0" y="0" width="${W}" height="${mid.toFixed(1)}" fill="#1b1a19"/>
+    <rect x="0" y="${mid.toFixed(1)}" width="${W}" height="${(H - mid).toFixed(1)}" fill="#2c2b29"/>
+    <line x1="0" y1="${mid.toFixed(1)}" x2="${W}" y2="${mid.toFixed(1)}" stroke="#3b3a38" stroke-width="1"/>
+    <path d="${area}" fill="rgba(129,182,76,.18)"/>
+    <path d="${line}" fill="none" stroke="#e8e7e5" stroke-width="1.6" stroke-linejoin="round"/>
+    ${circles}
+  </svg>`;
+}
+
+function reviewRowsHtml(res) {
+  const items = res.moves || [];
+  const sans = res.sans || [];
+  const KINDS = { best: ['Ótimo', '#81b64c'], excellent: ['Excelente', '#5fa5d9'], good: ['Bom', '#a8b3a0'], inaccuracy: ['Imprecisão', '#f0b429'], mistake: ['Erro', '#e07a2f'], blunder: ['Erro grave', '#d9544d'], forced: ['Forçado', '#7a7870'] };
+  if (!items.length) return '<div class="review-status">Sem lances registrados.</div>';
+  const rows = [];
+  for (let i = 0; i < items.length; i += 2) {
+    const n = Math.floor(i / 2) + 1;
+    const w = items[i], b = items[i + 1];
+    const fmt = (m, idx) => {
+      if (!m) return '<span></span>';
+      const k = KINDS[m.kind] || ['', '#888'];
+      const san = sans[idx] || m.san || m.uci || '';
+      return `<span class="rv"><i class="k-${m.kind}"></i>${esc(san)}</span>`;
+    };
+    rows.push(`<div class="review-row"><span class="num">${n}.</span>${fmt(w, i)}${fmt(b, i + 1)}</div>`);
+  }
+  return rows.join('');
+}
+
+// ================================================================ Progresso / rating (Stockfish)
+async function refreshProgress() {
+  const statsBox = $('ratingStats');
+  const chartBox = $('ratingChartBox');
+  const tableBox = $('ratingTableBox');
+  if (!statsBox || !chartBox || !tableBox) return;
+  if (!state.serverOnline) {
+    chartBox.innerHTML = '<div class="rating-empty">Servidor local offline — o histórico de rating precisa da API Python.</div>';
+    return;
+  }
+  const data = await api.ratingHistory();
+  if (!data || !data.ok) { chartBox.innerHTML = '<div class="rating-empty">Não foi possível carregar o histórico.</div>'; return; }
+  const hist = data.history || [];
+  const cur = data.current;
+  statsBox.innerHTML = `
+    <div class="stat-card"><span>Rating atual</span><strong>${cur != null ? Math.round(cur) : '—'}</strong></div>
+    <div class="stat-card"><span>Melhor rating</span><strong>${data.best != null ? Math.round(data.best) : '—'}</strong></div>
+    <div class="stat-card"><span>Partidas analisadas</span><strong>${data.count || 0}</strong></div>
+    <div class="stat-card"><span>V / E / D</span><strong>${data.wins || 0}/${data.draws || 0}/${data.losses || 0}</strong></div>`;
+  const info = $('ratingChartInfo');
+  if (info) info.textContent = hist.length ? `${hist.length} partida(s) · eval por Stockfish` : '';
+  if (!hist.length) {
+    chartBox.innerHTML = '<div class="rating-empty">Nenhuma partida analisada ainda. Termine uma partida para o Stockfish calcular seu rating e começar a linha do tempo.</div>';
+    tableBox.innerHTML = '<div class="rating-empty">Nenhuma partida analisada ainda.</div>';
+    return;
+  }
+  chartBox.innerHTML = ratingChartSvg(hist);
+  const rows = hist.slice().reverse().slice(0, 100).map((h) => {
+    const d = h.date ? new Date(h.date) : null;
+    const ds = d && !isNaN(d) ? d.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+    const cls = h.result === 'win' ? 'res-win' : h.result === 'loss' ? 'res-loss' : 'res-draw';
+    const rl = h.result === 'win' ? 'Vitória' : h.result === 'loss' ? 'Derrota' : 'Empate';
+    return `<tr><td>${esc(ds)}</td><td class="num">${Math.round(h.rating)}</td><td class="num">${Number(h.accuracy || 0).toFixed(1)}%</td><td class="${cls}">${rl}</td><td>${esc(h.level || '')}</td><td class="num">${h.moves || 0}</td><td class="num">${h.blunders || 0}/${h.mistakes || 0}/${h.inaccuracies || 0}</td></tr>`;
+  }).join('');
+  tableBox.innerHTML = `<table class="rating-table"><thead><tr><th>Data</th><th>Rating</th><th>Precisão</th><th>Resultado</th><th>Nível</th><th>Lances</th><th>EG/Er/Imp</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function ratingChartSvg(hist) {
+  const W = 720, H = 260, padL = 44, padR = 16, padT = 16, padB = 28;
+  const n = hist.length;
+  const vals = hist.map((h) => Number(h.rating) || 0);
+  let mn = Math.min(...vals), mx = Math.max(...vals);
+  if (mx - mn < 50) { mn -= 25; mx += 25; }
+  mn = Math.floor((mn - 20) / 50) * 50; mx = Math.ceil((mx + 20) / 50) * 50;
+  const x = (i) => padL + (n <= 1 ? (W - padL - padR) / 2 : (i / (n - 1)) * (W - padL - padR));
+  const y = (v) => padT + (1 - (v - mn) / (mx - mn)) * (H - padT - padB);
+  const line = vals.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+  const area = `${line} L${x(n - 1).toFixed(1)},${(H - padB).toFixed(1)} L${x(0).toFixed(1)},${(H - padB).toFixed(1)} Z`;
+  let grid = '';
+  const steps = 4;
+  for (let s = 0; s <= steps; s++) {
+    const v = mn + (mx - mn) * (s / steps);
+    const yy = y(v);
+    grid += `<line x1="${padL}" y1="${yy.toFixed(1)}" x2="${W - padR}" y2="${yy.toFixed(1)}" stroke="#2b2a28" stroke-width="1"/><text x="${padL - 8}" y="${(yy + 4).toFixed(1)}" text-anchor="end" fill="#a3a19d" font-size="11">${Math.round(v)}</text>`;
+  }
+  // pontos: vitoria/derrota/empate
+  let dots = '';
+  vals.forEach((v, i) => {
+    const r = hist[i].result;
+    const col = r === 'win' ? '#81b64c' : r === 'loss' ? '#e07a2f' : '#a8b3a0';
+    dots += `<circle cx="${x(i).toFixed(1)}" cy="${y(v).toFixed(1)}" r="${n > 60 ? 1.6 : 2.6}" fill="${col}"/>`;
+  });
+  // linha do melhor rating
+  const best = Math.max(...vals);
+  const bestIdx = vals.indexOf(best);
+  const bestLine = `<line x1="${padL}" y1="${y(best).toFixed(1)}" x2="${W - padR}" y2="${y(best).toFixed(1)}" stroke="#81b64c" stroke-width="1" stroke-dasharray="4 4" opacity=".7"/>
+    <text x="${W - padR - 4}" y="${(y(best) - 6).toFixed(1)}" text-anchor="end" fill="#81b64c" font-size="12" font-weight="700">Máx ${Math.round(best)}</text>
+    <circle cx="${x(bestIdx).toFixed(1)}" cy="${y(best).toFixed(1)}" r="4.5" fill="none" stroke="#81b64c" stroke-width="2"/>`;
+  // eixo x: primeiras/ultimas datas
+  const firstDate = hist[0].date ? new Date(hist[0].date).toLocaleDateString('pt-BR') : '';
+  const lastDate = hist[n - 1].date ? new Date(hist[n - 1].date).toLocaleDateString('pt-BR') : '';
+  const xlabels = `<text x="${padL}" y="${H - 8}" fill="#a3a19d" font-size="11">${esc(firstDate)}</text><text x="${W - padR}" y="${H - 8}" text-anchor="end" fill="#a3a19d" font-size="11">${esc(lastDate)}</text>`;
+  return `<svg class="rating-chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Linha do tempo de rating">
+    <defs><linearGradient id="rg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#81b64c" stop-opacity=".35"/><stop offset="1" stop-color="#81b64c" stop-opacity="0"/></linearGradient></defs>
+    ${grid}
+    <path d="${area}" fill="url(#rg)"/>
+    <path d="${line}" fill="none" stroke="#81b64c" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    ${bestLine}
+    ${dots}
+    ${xlabels}
+  </svg>`;
+}
+
+window.__xa_refreshProgress = refreshProgress;
 
 // ================================================================ global app
 const state = { core: null, sound: null, game: null, serverOnline: false };
@@ -1143,8 +1422,16 @@ async function boot() {
     state.serverOnline = ok;
     const game = state.game;
     if (game) game.serverOnline = ok;
-    $('engineTag').textContent = ok ? 'Rust WASM + Python' : 'Rust WASM (offline)';
-    if (ok) refreshStats();
+    if (ok) {
+      api.ping().then(() => {});
+      fetch('/api/ping').then((r) => r.json()).then((p) => {
+        $('engineTag').textContent = p && p.stockfish ? 'Rust + Python + Stockfish' : 'Rust WASM + Python';
+      }).catch(() => { $('engineTag').textContent = 'Rust WASM + Python'; });
+      refreshStats();
+      refreshProgress();
+    } else {
+      $('engineTag').textContent = 'Rust WASM (offline)';
+    }
   });
   setInterval(() => {
     if (!state.serverOnline) return;

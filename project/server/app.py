@@ -9,6 +9,11 @@ Serve a interface (frontend/) e expoe a API usada pelo jogo:
     POST /api/train/stop        interrompe o self-play
     GET  /api/train/status      progresso do self-play (jogos, ultimo resultado)
     POST /api/benchmark         mede a forca atual contra jogadas aleatorias
+    GET  /api/eval?fen=...      avaliacao em tempo real da posicao com Stockfish
+    POST /api/eval              {"fen": "..."} idem (JSON)
+    POST /api/analyze           {"fen": "...", "moves": [...]} analisa partida com Stockfish
+    GET  /api/rating            historico de rating estimado (linha do tempo)
+    POST /api/rating            {"rating": 1200, "accuracy": 78.5, ...} registra partida
 
 Roda totalmente offline, em 127.0.0.1. Uso:
     python -m server.app --port 8765 [--no-browser]
@@ -16,7 +21,9 @@ Roda totalmente offline, em 127.0.0.1. Uso:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
+import uuid
 import mimetypes
 import os
 import sys
@@ -35,6 +42,7 @@ if str(PROJECT) not in sys.path:
 import chess  # noqa: E402
 
 from engine.roles import Controller  # noqa: E402
+from server import sf as stockfish_mod  # noqa: E402
 
 HOST = "127.0.0.1"
 #: rotulos da interface -> (profundidade, tempo, ruido) para a IA python
@@ -48,6 +56,8 @@ UA_LABELS = {
 
 STATE_LOCK = threading.RLock()
 CONTROLLER: Controller | None = None
+SF_POOL = stockfish_mod.Pool()
+SF_LOCK = threading.Lock()
 TRAIN = {"running": False, "games": 0, "target": 0, "last": None, "started": None, "error": None}
 
 
@@ -74,7 +84,7 @@ def status_payload() -> dict:
         train["games"] = TRAIN.get("games", 0)
     return {
         "name": "XadrezIA",
-        "version": "2.0",
+        "version": "3.0",
         "level": lvl,
         "levelProgress": round(m.level_progress(), 4),
         "updates": m.updates,
@@ -86,9 +96,131 @@ def status_payload() -> dict:
         "weights": [round(w, 3) for w in m.weights],
         "bias": round(m.bias, 4),
         "training": train,
+        "stockfish": bool(stockfish_mod.find_stockfish()),
         "modelPath": str(m.path) if m.path else None,
         "updatedAt": time.time(),
     }
+
+
+def stockfish_name() -> str | None:
+    try:
+        return SF_POOL.name()
+    except Exception:
+        return None
+
+
+def eval_position(fen: str, depth: int = 14, time_ms: int | None = None) -> dict:
+    """Avaliacao em tempo real (Stockfish) de uma posicao, do ponto de vista das brancas."""
+    board = chess.Board(fen)
+    try:
+        info = SF_POOL.analyse(fen, depth=depth, time_ms=time_ms)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "fen": fen}
+    cp = int(info.get("whiteCp") or 0)
+    mate = info.get("mate")
+    # mate em N para quem joga: converte para "mate para as brancas"
+    mate_white = None
+    if mate is not None:
+        white_to_move = board.turn == chess.WHITE
+        mate_white = mate if white_to_move else -mate
+    wp = stockfish_mod.win_prob_white(cp)
+    if mate_white is not None and mate_white > 0:
+        wp = 1.0
+    elif mate_white is not None and mate_white < 0:
+        wp = 0.0
+    return {
+        "ok": True,
+        "engine": stockfish_name() or "Stockfish",
+        "fen": fen,
+        "cp": cp,
+        "mate": mate_white,
+        "whiteWinPct": round(wp * 1000, 2) / 10.0,
+        "best": info.get("best"),
+        "pv": info.get("pv")[:12],
+        "depth": info.get("depth"),
+        "score": round(cp / 100.0, 2) if mate_white is None else (99.0 if cp > 0 else -99.0),
+    }
+
+
+def analyze_game(fen: str, moves: list[str], depth: int = 12, time_ms: int | None = None) -> dict:
+    try:
+        return stockfish_mod.analyze_moves(fen, moves, depth=depth, time_ms=time_ms)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+MEMORY_DIR = ROOT / "memory"
+RATING_FILE = MEMORY_DIR / "rating.json"
+RATING_KEEP = 500
+
+
+def rating_payload() -> dict:
+    with STATE_LOCK:
+        try:
+            data = json.loads(RATING_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        hist = [h for h in (data.get("history") or []) if isinstance(h, dict)]
+        ratings = [float(h.get("rating", 0)) for h in hist if h.get("rating")]
+        wins = sum(1 for h in hist if h.get("result") == "win")
+        losses = sum(1 for h in hist if h.get("result") == "loss")
+        draws = len(hist) - wins - losses
+        return {
+            "ok": True,
+            "history": hist,
+            "count": len(hist),
+            "best": max(ratings) if ratings else None,
+            "current": ratings[-1] if ratings else None,
+            "wins": wins,
+            "losses": losses,
+            "draws": draws,
+        }
+
+
+def record_rating(entry: dict) -> dict:
+    """Acrescenta uma partida analisada ao historico de rating (rating estimado pelo Stockfish)."""
+    rating = entry.get("rating")
+    try:
+        rating = max(100.0, min(3400.0, float(rating)))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "rating invalido"}
+    rec = {
+        "id": str(entry.get("id") or uuid.uuid4().hex[:12]),
+        "date": entry.get("date") or datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "rating": round(rating, 1),
+        "accuracy": round(float(entry.get("accuracy") or 0), 1),
+        "result": entry.get("result") if entry.get("result") in ("win", "loss", "draw") else "draw",
+        "level": str(entry.get("level") or ""),
+        "moves": int(entry.get("moves") or 0),
+        "engine": str(entry.get("engine") or "Stockfish")[:40],
+        "blunders": int(entry.get("blunders") or 0),
+        "mistakes": int(entry.get("mistakes") or 0),
+        "inaccuracies": int(entry.get("inaccuracies") or 0),
+    }
+    with STATE_LOCK:
+        data = rating_payload()
+        hist = list(data["history"])
+        # idempotente: mesma partida nao entra duas vezes
+        hist = [h for h in hist if h.get("id") != rec["id"]]
+        hist.append(rec)
+        hist = hist[-RATING_KEEP:]
+        ratings = [float(h.get("rating", 0)) for h in hist if h.get("rating")]
+        out = {
+            "history": hist,
+            "count": len(hist),
+            "best": max(ratings) if ratings else None,
+            "current": ratings[-1] if ratings else None,
+            "wins": sum(1 for h in hist if h.get("result") == "win"),
+            "losses": sum(1 for h in hist if h.get("result") == "loss"),
+            "draws": sum(1 for h in hist if h.get("result") == "draw"),
+        }
+        out["ok"] = True
+        tmp = RATING_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(RATING_FILE)
+    return out
 
 
 def choose_move(fen: str, label: str) -> dict:
@@ -185,7 +317,7 @@ def api_json(handler: BaseHTTPRequestHandler, obj: dict, code: int = 200) -> Non
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "XadrezIA/2.0"
+    server_version = "XadrezIA/3.0"
 
     # ---------------------------------------------------------------- helpers
     def _body(self) -> dict:
@@ -208,7 +340,21 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         try:
             if path == "/api/ping":
-                return api_json(self, {"ok": True, "name": "XadrezIA", "version": "2.0"})
+                return api_json(self, {"ok": True, "name": "XadrezIA", "version": "3.0", "stockfish": bool(stockfish_mod.find_stockfish())})
+            if path == "/api/rating":
+                return api_json(self, rating_payload())
+            if path == "/api/eval":
+                qs = urllib.parse.parse_qs(parsed.query)
+                fen = (qs.get("fen") or [chess.STARTING_FEN])[0]
+                try:
+                    chess.Board(fen)
+                except ValueError:
+                    return api_json(self, {"ok": False, "error": "FEN invalido"}, 400)
+                try:
+                    depth = max(6, min(24, int((qs.get("depth") or ["12"])[0])))
+                except ValueError:
+                    depth = 12
+                return api_json(self, eval_position(fen, depth=depth))
             if path == "/api/status":
                 return api_json(self, status_payload())
             if path == "/api/train/status":
@@ -274,6 +420,27 @@ class Handler(BaseHTTPRequestHandler):
                         return api_json(self, {"registered": True, "move": None, "status": status_payload()})
                     label = "master"
                 return api_json(self, choose_move(fen, label))
+            if path == "/api/rating":
+                return api_json(self, record_rating(body if isinstance(body, dict) else {}))
+            if path == "/api/eval":
+                fen = str(body.get("fen") or chess.STARTING_FEN)
+                try:
+                    chess.Board(fen)
+                except ValueError:
+                    return api_json(self, {"ok": False, "error": "FEN invalido"}, 400)
+                depth = max(6, min(24, int(body.get("depth", 12) or 12)))
+                return api_json(self, eval_position(fen, depth=depth))
+            if path == "/api/analyze":
+                fen = str(body.get("fen") or chess.STARTING_FEN)
+                moves = body.get("moves") or []
+                try:
+                    chess.Board(fen)
+                except ValueError:
+                    return api_json(self, {"ok": False, "error": "FEN invalido"}, 400)
+                if not isinstance(moves, list):
+                    return api_json(self, {"ok": False, "error": "moves invalido"}, 400)
+                depth = max(6, min(18, int(body.get("depth", 12) or 12)))
+                return api_json(self, analyze_game(fen, [str(m) for m in moves], depth=depth))
             if path == "/api/game/end":
                 return api_json(self, learn_from_game(body))
             if path == "/api/train/start":
@@ -289,6 +456,7 @@ class Handler(BaseHTTPRequestHandler):
                 import threading as _t
 
                 _t.Timer(0.4, self.server.shutdown).start()
+                _t.Timer(0.6, SF_POOL.close).start()
                 return api_json(self, {"bye": True})
             return api_json(self, {"error": "endpoint desconhecido"}, 404)
         except (BrokenPipeError, ConnectionAbortedError):

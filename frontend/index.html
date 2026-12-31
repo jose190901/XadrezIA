@@ -20,6 +20,7 @@
       <button class="side-item active" data-view="play" title="Jogar"><span class="ico" aria-hidden="true">♟</span><span>Jogar</span></button>
       <button class="side-item" data-view="puzzles" title="Puzzles"><span class="ico" aria-hidden="true">♞</span><span>Puzzles</span></button>
       <button class="side-item" data-view="learn" title="Aprender"><span class="ico" aria-hidden="true">♜</span><span>Aprender</span></button>
+      <button class="side-item" data-view="progress" title="Seu progresso e rating"><span class="ico" aria-hidden="true">♚</span><span>Progresso</span></button>
       <button class="side-item" data-view="engine" title="Motor e treino"><span class="ico" aria-hidden="true">♛</span><span>Motor</span></button>
     </nav>
     <div class="side-foot">
@@ -52,7 +53,7 @@
             </div>
             <div class="board-column">
               <div class="ranks" id="ranks" aria-hidden="true"></div>
-              <div class="board-wrap">
+              <div class="board-wrap" id="boardWrap">
                 <div class="board" id="board" role="grid" aria-label="Tabuleiro de xadrez" tabindex="0"></div>
                 <div class="board-overlay" id="boardOverlay" hidden></div>
                 <div class="promo" id="promo" hidden></div>
@@ -88,6 +89,9 @@
 
           <div class="moves-box">
             <div class="moves-head"><span>Lances</span><span class="moves-engine" id="engineTag">Rust + Python</span></div>
+            <div class="review-inline" id="reviewInline" hidden>
+              <div class="review-status" id="reviewStatus">Analisando com Stockfish…</div>
+            </div>
             <div class="moves-list" id="movesList" aria-label="Histórico de lances"></div>
           </div>
 
@@ -140,10 +144,27 @@
         <h2>Como jogar</h2>
         <p class="muted">Tudo funciona offline: tabuleiro, regras e IA rodam no seu computador.</p>
         <div class="learn-grid">
-          <div class="learn-card"><h3>Jogar</h3><p>Clique em uma peça e depois na casa de destino, ou arraste-a. Cliques em casas ilegais são ignorados com aviso sonoro. Use <b>Dica</b> para ver um lance sugerido e <b>Voltar</b> para desfazer seu último lance.</p></div>
+          <div class="learn-card"><h3>Jogar</h3><p>Clique em uma peça e depois na casa de destino, ou arraste-a. O tabuleiro mostra apenas o último lance. Use <b>Dica</b> para ver um lance sugerido (Stockfish) e <b>Voltar</b> para desfazer seu último lance. Ao terminar, cada partida é analisada pelo Stockfish e entra na sua linha do tempo de rating.</p></div>
           <div class="learn-card"><h3>IA que evolui</h3><p>A IA aprende com cada partida que você termina (vitória, derrota ou empate) e também treina contra si mesma com TD(λ). O nível sobe conforme os pesos são atualizados.</p></div>
           <div class="learn-card"><h3>Promoção e roque</h3><p>Peões que chegam à última fileira abrem o seletor de promoção (Dama, Torre, Bispo, Cavalo). O roque é feito arrastando o rei duas casas.</p></div>
           <div class="learn-card"><h3>Atalhos</h3><p><kbd>N</kbd> novo jogo · <kbd>F</kbd> girar tabuleiro · <kbd>H</kbd> dica · <kbd>Z</kbd> voltar · <kbd>R</kbd> desistir</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PROGRESSO -->
+    <section class="view" id="view-progress">
+      <div class="card-page">
+        <h2>Seu progresso</h2>
+        <p class="muted">Linha do tempo de rating estimado pelo <b>Stockfish</b> a cada partida terminada (até 500 partidas no histórico).</p>
+        <div class="rating-stats" id="ratingStats"></div>
+        <div class="rating-chart-wrap">
+          <h3><span>Linha do tempo de rating</span><small id="ratingChartInfo"></small></h3>
+          <div id="ratingChartBox"><div class="rating-empty">Carregando…</div></div>
+        </div>
+        <div class="panel-box">
+          <h3>Últimas partidas analisadas</h3>
+          <div id="ratingTableBox"><div class="rating-empty">Nenhuma partida analisada ainda.</div></div>
         </div>
       </div>
     </section>
@@ -185,6 +206,7 @@
     <div class="result-badge" id="resultBadge">♔</div>
     <h2 id="resultTitle">Fim de jogo</h2>
     <p id="resultText"></p>
+    <div class="review" id="resultReview" hidden></div>
     <div class="modal-actions">
       <button class="btn primary" id="btnRematch">Jogar novamente</button>
       <button class="btn" id="btnCloseResult">Ver tabuleiro</button>
@@ -222,8 +244,8 @@
     <h2 id="settingsTitle">Configurações</h2>
     <div class="new-opts">
       <label class="opt-row"><input type="checkbox" id="setSound" checked> Sons do tabuleiro</label>
-      <label class="opt-row"><input type="checkbox" id="setDots" checked> Mostrar lances legais</label>
-      <label class="opt-row"><input type="checkbox" id="setEval" checked> Barra de avaliação</label>
+      <label class="opt-row"><input type="checkbox" id="setEval" checked> Mostrar barra de vantagem</label>
+      <label class="opt-row"><input type="checkbox" id="setRealtimeEval" checked> Avaliação em tempo real (Stockfish)</label>
     </div>
     <div class="modal-actions">
       <button class="btn primary" id="btnSaveSettings">Salvar</button>

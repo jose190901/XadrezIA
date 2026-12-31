@@ -50,3 +50,19 @@ export async function trainStatus() {
 export async function benchmark(games) {
   try { return await post('/api/benchmark', { games }); } catch { return null; }
 }
+
+export async function evalPos(fen, opts) {
+  try { return await post('/api/eval', Object.assign({ fen }, opts || {})); } catch { return null; }
+}
+
+export async function analyzeGame(fen, moves, depth) {
+  try { return await post('/api/analyze', { fen, moves, depth }); } catch { return null; }
+}
+
+export async function ratingHistory() {
+  try { return await req('/api/rating'); } catch { return null; }
+}
+
+export async function recordRating(entry) {
+  try { return await post('/api/rating', entry); } catch { return null; }
+}

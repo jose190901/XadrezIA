@@ -2,15 +2,17 @@
 
 Jogo de xadrez local (Windows) com interface **estilo chess.com** e uma IA que **aprende e evolui** — 100% offline, sem internet.
 
-## Novidades da v3
+## Novidades da v4
 
-- **Peças do tamanho do tabuleiro**: as peças do chess.com (Neo) preenchem a casa inteira, como no site.
-- **Só o último lance marcado**: nada de bolinhas, anéis, seleção ou xeque no tabuleiro — apenas o destaque amarelo do último lance.
-- **Barra de vantagem opcional**: em *Configurações* dá para **desligar a barra de avaliação**.
-- **Avaliação em tempo real (Stockfish)**: em *Configurações* dá para ligar/desligar; com ela ligada, cada lance é avaliado pelo Stockfish 19 (profundidade 12) e a barra mostra `+0.3`, `-1.2`, `+M4`...
-- **Dica do Stockfish**: o botão de dica pede o melhor lance ao Stockfish (profundidade 14).
-- **Análise de cada partida**: ao terminar (xeque-mate, desistência, tempo...), o Stockfish analisa lance a lance: precisão, rating estimado, classificação de cada lance (Ótimo, Excelente, Bom, Imprecisão, Erro, Erro grave), gráfico de avaliação e lista de lances.
-- **Progresso e linha do tempo de rating**: a aba **Progresso** mostra rating atual, melhor rating, partidas analisadas, V/E/D, um **gráfico de rating ao longo das partidas** e a tabela das últimas 100 partidas. Cada partida finalizada vira um ponto no gráfico.
+- **IA mais inteligente (Stockfish 19)**: o rating escolhido na linha do tempo (100 a 2900) limita a for?a real do motor (Elo/Skill) ? de Iniciante a Grande Mestre a IA ? advers?ria de verdade.
+- **Linha do tempo de rating 100?2900**: deslize para escolher o n?vel (passo 10); o nome do n?vel aparece ao vivo.
+- **Avalia??o e classifica??o em tempo real**: o Stockfish 19 (profundidade 12, MultiPV, determin?stico) classifica cada lance; o s?mbolo aparece **antes** do lance no hist?rico, como no chess.com.
+- **11 s?mbolos do chess.com**: `!!` Brilhante, `!` ?timo, `?` Melhor, `?` Excelente, `?` Bom, `?` Teoria, `?` For?ado, `?` Perdido, `!?` Imprecis?o, `?` Erro, `??` Erro grave ? com a legenda completa na aba **An?lise**.
+- **Setas laranja**: segure o bot?o direito e arraste para desenhar v?rias setas; clicar com o esquerdo ou jogar um lance apaga todas. A dica desenha a seta do melhor lance do Stockfish no tabuleiro.
+- **Sons suaves de madeira**: os 9 sons das pe?as foram refeitos (WAV suave).
+- **Aba An?lise** substitui puzzles e "aprender": avalia??o, melhor lance, linha principal, profundidade e legenda em tempo real.
+- **An?lise p?s-partida**: o Stockfish analisa a partida inteira (precis?o, rating estimado, gr?fico e classifica??o de cada lance) e o resultado entra na linha do tempo de rating da aba **Progresso** (100+ partidas).
+- **Configura??es**: barra de vantagem liga/desliga e avalia??o em tempo real (Stockfish) liga/desliga.
 
 ## Stockfish (GPLv3)
 

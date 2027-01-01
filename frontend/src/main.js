@@ -1,17 +1,39 @@
 import { loadCore } from './wasm.js';
 import { sound as sharedSound } from './sound.js';
 import { BoardView } from './board.js';
-import { PUZZLES } from './puzzles.js';
 import * as api from './api.js';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
-const AI_NAMES = {
-  random: { name: 'Iniciante', rating: 'N\u00edvel 1 \u00b7 joga ao acaso' },
-  novice: { name: 'Aprendiz', rating: 'N\u00edvel 2 \u00b7 come\u00e7a a enxergar' },
-  club: { name: 'Clube', rating: 'N\u00edvel 3 \u00b7 t\u00e1ticas simples' },
-  expert: { name: 'Expert', rating: 'N\u00edvel 4 \u00b7 busca 3 lances' },
-  master: { name: 'Mestre', rating: 'N\u00edvel 5 \u00b7 busca profunda' },
+const RATING_MIN = 100, RATING_MAX = 2900;
+const RATING_BANDS = [
+  [500, 'Iniciante', 'aprende os primeiros lances'],
+  [1000, 'Amador', 'táticas simples e alguns erros'],
+  [1500, 'Intermediário', 'jogo sólido de clube'],
+  [1900, 'Avançado', 'tática forte e cálculo preciso'],
+  [2300, 'Especialista', 'jogo de mestre'],
+  [2700, 'Mestre', 'força de GM'],
+  [99999, 'Grande Mestre', 'Stockfish 19 no máximo'],
+];
+const ratingName = (r) => { const v = clampRating(r); for (const b of RATING_BANDS) if (v < b[0]) return b[1]; return 'Grande Mestre'; };
+const clampRating = (r) => Math.max(RATING_MIN, Math.min(RATING_MAX, Math.round((Number(r) || 1500) / 10) * 10));
+
+// Metadados dos 11 símbolos de classificação (espelham server/sf.py KIND_META).
+const KIND_META = {
+  brilliant:  { symbol: '!!', label: 'Brilhante',   color: '#26c2a3', desc: 'sacrifício correto que muda o jogo' },
+  great:      { symbol: '!',  label: 'Ótimo',      color: '#5c8bb0', desc: 'melhor lance quando a 2ª opção é muito pior' },
+  best:       { symbol: '★', label: 'Melhor',     color: '#81b64c', desc: 'a primeira escolha do Stockfish' },
+  excellent:  { symbol: '✓', label: 'Excelente',  color: '#95b776', desc: 'quase tão bom quanto o melhor' },
+  good:       { symbol: '·', label: 'Bom',        color: '#a8b3a0', desc: 'lance sólido, perde pouco' },
+  book:       { symbol: '☕', label: 'Teoria',     color: '#d6b48a', desc: 'abertura consagrada (livro)' },
+  forced:     { symbol: '→', label: 'Forçado',    color: '#8f8c86', desc: 'era o único lance legal' },
+  miss:       { symbol: '✕', label: 'Perdido',     color: '#ff7769', desc: 'deixou escapar uma vitória' },
+  inaccuracy: { symbol: '!?', label: 'Imprecisão', color: '#f0b429', desc: 'perde entre 6% e 10% de chances' },
+  mistake:    { symbol: '?',  label: 'Erro',        color: '#e07a2f', desc: 'perde entre 10% e 20% de chances' },
+  blunder:    { symbol: '??', label: 'Erro grave',  color: '#d9544d', desc: 'perde mais de 20% de chances' },
 };
+const KIND_ORDER = ['brilliant', 'great', 'best', 'excellent', 'good', 'book', 'forced', 'miss', 'inaccuracy', 'mistake', 'blunder'];
+const kindMeta = (k) => KIND_META[k] || { symbol: '', label: k || '', color: '#a8b3a0', desc: '' };
+const symHtml = (k, cls = '') => { const m = KIND_META[k]; if (!m) return ''; return `<span class="sym k-${k} ${cls}" style="color:${m.color}" title="${esc(m.label)}">${esc(m.symbol)}</span>`; };
 
 const $ = (id) => document.getElementById(id);
 const SOUND_ON_ICON = "data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27 fill=%27none%27 stroke=%27%23ffffff%27 stroke-width=%272%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27%3E%3Cpath d=%27M11 5 6 9H2v6h4l5 4V5z%27 fill=%27%23ffffff%27 stroke=%27%23ffffff%27/%3E%3Cpath class=%27wave%27 d=%27M15.5 8.5a5 5 0 0 1 0 7%27/%3E%3Cpath class=%27wave%27 d=%27M19 5a10 10 0 0 1 0 14%27/%3E%3C/svg%3E";
@@ -29,9 +51,12 @@ class Game {
     this.over = false;
     this.engineColor = 'b';
     this.playerColor = 'w';
-    this.level = 'random';
+    this.rating = 1500;          // rating da IA: 100..2900 (linha do tempo)
     this.result = null;
     this.hintMove = null;
+    this.liveMarks = {};         // indice do lance -> {kind,symbol,label,color,...} (Stockfish em tempo real)
+    this.arrows = [];            // setas do usuario (botao direito)
+    this.liveInfo = null;        // ultima classificacao ao vivo
     this.clock = { w: START_TIME_MS, b: START_TIME_MS };
     this.timer = null;
     this.lastTick = 0;
@@ -50,11 +75,17 @@ class Game {
     this._fsWatcher = null;
     this.history = [];          // snapshots para "voltar"
     this.sessionId = 0;
+    if (prefs.rating) this.rating = clampRating(prefs.rating);
+    this.renderLegend();
 
     this.bindBoard();
     this.bindUi();
     this.renderAll();
     this.newGame({ flip: false, clock: true, color: 'w' });
+  }
+
+  savePrefs() {
+    try { localStorage.setItem('xa_prefs', JSON.stringify({ sound: this.sound.enabled, showEval: this.showEval, realtimeEval: this.realtimeEval, rating: this.rating })); } catch (_) { /* ignora */ }
   }
 
   // ------------------------------------------------------------ estado
@@ -66,8 +97,6 @@ class Game {
     this.hintMove = null;
     this.clockEnabled = clock;
     this.extraFen = null;
-    this.puzzleMode = false;
-    this.puzzleSolution = null;
     this._stateKey = null;
     this.engineRunning = false;
     if (color === 'r' || flip) color = Math.random() < 0.5 ? 'w' : 'b';
@@ -82,6 +111,10 @@ class Game {
     this.promotionUi = null;
     this.thinking = false;
     this.hintMove = null;
+    this.liveMarks = {};
+    this.arrows = [];
+    this.liveInfo = null;
+    this.updateLivePanel();
     this.clock = { w: START_TIME_MS, b: START_TIME_MS };
     this.board.setOrientation(this.playerColor);
     this.sound.play('game-start');
@@ -220,13 +253,45 @@ class Game {
     if (this.over || this.thinking) return false;
     const st = this.state;
     if (!st.moves.includes(uci)) { this.sound.play('illegal'); return false; }
+    this.arrows = [];
+    this.hintMove = null;
+    const beforeFen = st.fen;
     this.sessionId++;
     this.moves.push(uci);
+    const session = this.sessionId;
+    const idx = this.moves.length - 1;
     this.afterMove(uci, st);
-    if (this.puzzleMode) { this.checkPuzzle(); return true; }
+    this.classifyLive(beforeFen, uci, idx, session);
     this.syncServer();
     this.maybeEngineTurn();
     return true;
+  }
+
+  // Classificacao em tempo real (Stockfish): busca o simbolo do lance assim que ele e jogado.
+  async classifyLive(beforeFen, uci, idx, session) {
+    if (!this.serverOnline) return;
+    try {
+      const r = await api.classifyMove({ fen: beforeFen, uci, depth: 10 });
+      if (!r || !r.ok) return;
+      if (idx >= this.moves.length || this.moves[idx] !== uci) return;
+      this.liveMarks[idx] = { kind: r.kind, symbol: r.symbol, label: r.label, color: r.color, bestSan: r.bestSan, pvSan: r.pvSan, depth: r.depth, evals: r.evalWhite, loss: r.loss, accuracy: r.accuracy };
+      this.liveInfo = { idx, ...this.liveMarks[idx], uci, san: r.san };
+      this.updateLivePanel();
+      this.renderMoves();
+    } catch (_) { /* classificacao indisponivel */ }
+  }
+
+  updateLivePanel() {
+    const info = this.liveInfo;
+    const box = $('liveEvalBox');
+    if (!box) return;
+        $('liveEvalValue').textContent = info ? (info.evals != null ? (info.evals >= 0 ? '+' : '') + Number(info.evals).toFixed(2) : '—') : '—';
+    if (info) {
+      $('liveEvalMark').innerHTML = `${symHtml(info.kind)} ${esc(info.label || '')} ${esc(info.san || '')}`;
+    } else $('liveEvalMark').textContent = '—';
+    $('liveEvalBest').textContent = info && info.bestSan ? info.bestSan : '—';
+    $('liveEvalPv').textContent = info && info.pvSan ? info.pvSan : '—';
+    $('liveEvalDepth').textContent = info && info.depth ? `Stockfish d${info.depth}` : '—';
   }
 
   afterMove(uci, beforeState) {
@@ -306,10 +371,10 @@ class Game {
     try {
       const st = this.state;
       let move = null;
-      const label = this.level;
-      // Niveis fortes combinam com a IA Python estudada; iniciante usa Rust/WASM rapido.
-      if ((label === 'expert' || label === 'master') && this.serverOnline) {
-          const res = await api.engineMove(st.fen, label);
+      const label = this.rating >= 1900 ? 'master' : this.rating >= 1300 ? 'club' : 'novice';
+      // A IA usa o Stockfish 19 com força calibrada pelo rating (100..2900) escolhido na linha do tempo.
+      if (this.serverOnline) {
+        const res = await api.engineMove(st.fen, this.rating);
         if (res && res.move) move = res.move;
       }
       if (!move) {
@@ -321,7 +386,7 @@ class Game {
         move = legal[Math.floor(Math.random() * legal.length)];
       }
       // pequena pausa estetica para o spinner aparecer
-      const minDelay = label === 'random' ? 250 : 420;
+      const minDelay = this.rating < 600 ? 260 : this.rating < 1320 ? 320 : 420;
       const elapsed = performance.now() - started;
       if (elapsed < minDelay) await new Promise((r) => setTimeout(r, minDelay - elapsed));
       if (session !== this.sessionId || this.over) return;
@@ -331,7 +396,9 @@ class Game {
         move = legal[Math.floor(Math.random() * legal.length)];
       }
       const before = this.state;
+      const beforeFen = before.fen;
       this.moves.push(move);
+      this.classifyLive(beforeFen, move, this.moves.length - 1, session);
       const after = this.state;
       const piece = this.pieceAt(before, move.slice(0, 2));
       const target = this.pieceAt(before, move.slice(2, 4));
@@ -367,22 +434,10 @@ class Game {
       if (color === 'r') color = Math.random() < 0.5 ? 'w' : 'b';
       const flip = color === 'b';
       const clock = $('optClock').checked;
-      const modalLvl = $('modalLevel') ? $('modalLevel').querySelector('button.active') : null;
       $('modalNew').hidden = true;
       $('modalResult').hidden = true;
-      if (modalLvl) this.setLevel(modalLvl.dataset.level);
       this.newGame({ flip, clock, color });
     });
-    if ($('modalLevel')) {
-      $('modalLevel').addEventListener('click', (e) => {
-        const btn = e.target.closest('button');
-        if (!btn) return;
-        for (const b of $('modalLevel').children) {
-          b.classList.toggle('active', b === btn);
-          b.setAttribute('aria-checked', String(b === btn));
-        }
-      });
-    }
     $('btnFlip').addEventListener('click', () => {
       this.board.setOrientation(this.board.orientation === 'w' ? 'b' : 'w');
     });
@@ -393,6 +448,7 @@ class Game {
       $('setSound').checked = this.sound.enabled;
       this.sound.unlock();
       if (this.sound.enabled) this.sound.play('move-self');
+      this.savePrefs();
     });
     $('btnHint').addEventListener('click', () => this.hint());
     $('btnUndo').addEventListener('click', () => this.undo());
@@ -412,19 +468,19 @@ class Game {
       this.sound.enabled = $('setSound').checked;
       this.showEval = $('setEval').checked;
       if ($('setRealtimeEval')) this.realtimeEval = $('setRealtimeEval').checked;
-      try { localStorage.setItem('xa_prefs', JSON.stringify({ sound: this.sound.enabled, showEval: this.showEval, realtimeEval: this.realtimeEval })); } catch (_) { /* ignora */ }
+      this.savePrefs();
       this.applySettings();
       $('modalSettings').hidden = true;
       this.renderAll();
     });
 
-    // niveis
-    $('levelSelect').addEventListener('click', (e) => {
-      const btn = e.target.closest('button');
-      if (!btn) return;
-      const newLvl = btn.dataset.level;
-      this.setLevel(newLvl);
-    });
+    // linha do tempo de rating (slider 100..2900) no painel e no modal
+    for (const id of ['ratingSlider', 'modalRating']) {
+      const input = $(id);
+      if (!input) continue;
+      input.addEventListener('input', () => { this.paintRating(input.value, id === 'modalRating'); });
+      input.addEventListener('change', () => { this.setRating(input.value); });
+    }
 
     // cor
     $('sideSelect').addEventListener('click', (e) => {
@@ -457,41 +513,59 @@ class Game {
       btn.addEventListener('click', () => {
         for (const b of document.querySelectorAll('.side-item[data-view]')) b.classList.toggle('active', b === btn);
         for (const v of document.querySelectorAll('.view')) v.classList.toggle('active', v.id === `view-${btn.dataset.view}`);
-        if (btn.dataset.view === 'puzzles' && window.__xa_refreshPuzzles) window.__xa_refreshPuzzles();
+        if (btn.dataset.view === 'analysis') { this.renderLegend(); this.updateLivePanel(); }
         if (btn.dataset.view === 'engine') refreshEnginePanel();
         if (btn.dataset.view === 'progress') refreshProgress();
       });
     }
   }
 
-  setLevel(newLvl) {
-    if (!newLvl) return;
-    this.engineLevel = newLvl;
-    this.level = newLvl;
-    this.extraFen = null;
-    this.puzzleMode = false;
-    this.moves = [];
-    this._stateKey = null;
-    this._stateCache = null;
-    this.selected = null;
-    this.over = false;
-    this.result = null;
-    this.thinking = false;
-    this.engineRunning = false;
-    this.history = [];
-    this.sessionId++;
-    this.clock = { w: START_TIME_MS, b: START_TIME_MS };
-    this.board.clearHighlights();
-    this.sound.play('game-start');
-    for (const b of $('levelSelect').children) {
-      b.classList.toggle('active', b.dataset.level === newLvl);
-      b.setAttribute('aria-checked', String(b.dataset.level === newLvl));
+  // Atualiza a linha do tempo (visual) com o rating escolhido.
+  paintRating(r, modal = false) {
+    const v = clampRating(r);
+    const name = ratingName(v);
+    const pct = ((v - RATING_MIN) / (RATING_MAX - RATING_MIN)) * 100;
+    const set = (valId, nameId, fillId, sliderId) => {
+      const val = $(valId), nm = $(nameId), fill = $(fillId), sl = $(sliderId);
+      if (val) val.textContent = String(v);
+      if (nm) { nm.textContent = name; nm.dataset.band = name; }
+      if (fill) fill.style.width = `${pct.toFixed(1)}%`;
+      if (sl) {
+        sl.value = String(v);
+        sl.style.setProperty('--pct', `${pct.toFixed(1)}%`);
+        sl.setAttribute('aria-valuetext', `${v}, ${name}`);
+      }
+    };
+    set('ratingValue', 'ratingName', 'ratingFill', 'ratingSlider');
+    set('modalRatingValue', 'modalRatingName', 'modalRatingFill', 'modalRating');
+    if (!modal && v !== this.rating) {
+      // arrastando: antecipa o nome do oponente no cartao, sem reiniciar a partida ainda
+      const top = $('playerTop'), bottom = $('playerBottom');
+      const topIsEngine = this.engineColor === 'b';
+      const engRating = topIsEngine ? top.querySelector('.player-rating') : bottom.querySelector('.player-rating');
+      if (engRating) engRating.textContent = `${name} · ${v}`;
     }
-    this.updatePlayerCards();
-    this.renderAll();
-    this.refreshStatus();
-    if (!this.over && this.clockEnabled) this.startClock();
-    if (!this.over && this.state.turn === this.engineColor) this.maybeEngineTurn();
+  }
+
+  setRating(newRating) {
+    const r = clampRating(newRating);
+    const changed = r !== this.rating;
+    this.rating = r;
+    this.savePrefs();
+    this.paintRating(r);
+    if (!changed) { this.updatePlayerCards(); return; }
+    // mudou a forca: comeca uma nova partida contra o novo rating (como trocar de bot no chess.com)
+    this.newGame({ flip: this.playerColor === 'b', clock: this.clockEnabled, color: this.playerColor });
+  }
+
+  renderLegend() {
+    const grid = $('legendGrid');
+    if (!grid || grid.dataset.rendered) return;
+    grid.dataset.rendered = '1';
+    grid.innerHTML = KIND_ORDER.map((k) => {
+      const m = KIND_META[k];
+      return `<div class="legend-item"><span class="legend-sym k-${k}" style="color:${m.color}">${esc(m.symbol)}</span><div><strong style="color:${m.color}">${esc(m.label)}</strong><small>${esc(m.desc)}</small></div></div>`;
+    }).join('');
   }
 
   selectedColor() {
@@ -501,16 +575,11 @@ class Game {
 
   showModal(id) {
     if (id === 'modalNew') {
-      const cur = this.level;
-      for (const b of document.querySelectorAll('#levelSelect button')) {
-        b.classList.toggle('active', b.dataset.level === cur);
-        b.setAttribute('aria-checked', String(b.dataset.level === cur));
-      }
-      if ($('modalLevel')) {
-        for (const b of $('modalLevel').children) {
-          b.classList.toggle('active', b.dataset.level === cur);
-          b.setAttribute('aria-checked', String(b.dataset.level === cur));
-        }
+      this.paintRating(this.rating, true);
+      const side = this.playerColor === 'b' ? 'b' : 'w';
+      for (const b of $('sideSelect').children) {
+        b.classList.toggle('active', b.dataset.side === side);
+        b.setAttribute('aria-checked', String(b.dataset.side === side));
       }
       $('optFlip').checked = this.playerColor === 'b';
       $('optClock').checked = this.clockEnabled;
@@ -521,9 +590,25 @@ class Game {
   // ------------------------------------------------------------ tabuleiro: input
   bindBoard() {
     const el = $('board');
+    const wrap = $('boardWrap');
     let drag = null;
+    let arrowDrag = null; // {from, sq}
+
+    // botao direito: seta laranja estilo chess.com; varias setas; some com clique esquerdo/lance
+    const renderArrows = () => this.renderArrows();
 
     const onPointerDown = (e) => {
+      if (e.button === 2) {
+        const sq = this.board.squareFromPoint(e.clientX, e.clientY);
+        if (!sq) return;
+        e.preventDefault();
+        arrowDrag = { from: sq, sq: null };
+        try { wrap.setPointerCapture?.(e.pointerId); } catch (_) { /* sintetico */ }
+        return;
+      }
+      if (e.button !== 0) return;
+      // clique esquerdo: apaga todas as setas
+      if (this.arrows.length) { this.arrows = []; this.renderArrows(); }
       if (this.over || this.thinking) return;
       this.sound.unlock();
       const sq = this.board.squareFromPoint(e.clientX, e.clientY);
@@ -547,11 +632,29 @@ class Game {
     };
 
     const onPointerMove = (e) => {
+      if (arrowDrag) {
+        const sq = this.board.squareFromPoint(e.clientX, e.clientY);
+        arrowDrag.sq = sq && sq !== arrowDrag.from ? sq : null;
+        renderArrows();
+        return;
+      }
       if (!drag) return;
       if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 6) drag.moved = true;
     };
 
     const onPointerUp = (e) => {
+      if (arrowDrag) {
+        const a = arrowDrag;
+        arrowDrag = null;
+        const to = this.board.squareFromPoint(e.clientX, e.clientY);
+        if (to && to !== a.from) {
+          const i = this.arrows.findIndex((x) => x.from === a.from && x.to === to);
+          if (i >= 0) this.arrows.splice(i, 1); // arrastar de novo a mesma seta apaga
+          else this.arrows.push({ from: a.from, to });
+        }
+        renderArrows();
+        return;
+      }
       if (!drag) return;
       const from = drag.from;
       const wasDrag = drag.moved;
@@ -575,6 +678,56 @@ class Game {
     el.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    el.addEventListener('pointercancel', () => { arrowDrag = null; drag = null; renderArrows(); });
+    window.addEventListener('blur', () => { if (arrowDrag) { arrowDrag = null; renderArrows(); } });
+    // suprime o menu de contexto sobre o tabuleiro (necessario para as setas)
+    for (const t of [el, wrap]) t.addEventListener('contextmenu', (e) => e.preventDefault());
+    el.addEventListener('mousedown', (e) => { if (e.button === 2) e.preventDefault(); });
+  }
+
+  // Desenha as setas laranja (usuario + dica) em SVG sobre o tabuleiro.
+  renderArrows() {
+    const svg = $('boardOverlay');
+    if (!svg) return;
+    const wrap = $('boardWrap');
+    if (!wrap || !this.board.squares) return;
+    const wr = wrap.getBoundingClientRect();
+    if (!wr.width || !wr.height) return;
+    const list = [...(this.arrows || [])];
+    if (this.hintMove && this.hintMove.length >= 4) list.push({ from: this.hintMove.slice(0, 2), to: this.hintMove.slice(2, 4), hint: true });
+    const S = 100; // tamanho de cada casa no viewBox 800x800
+    const center = (sq) => {
+      const c = this.board.squares.get(sq);
+      if (!c) return null;
+      const r = c.getBoundingClientRect();
+      return { x: ((r.left + r.width / 2) - wr.left) / wr.width * 800, y: ((r.top + r.height / 2) - wr.top) / wr.height * 800 };
+    };
+    const parts = [];
+    for (const a of list) {
+      const p = center(a.from), q = center(a.to);
+      if (!p || !q) continue;
+      const dx = q.x - p.x, dy = q.y - p.y;
+      const len = Math.hypot(dx, dy) || 1;
+      const ux = dx / len, uy = dy / len;
+      const head = S * 0.42, shaft = S * 0.30, width = S * 0.24;
+      const sx = p.x + ux * S * 0.34, sy = p.y + uy * S * 0.34; // inicio da haste (dentro da casa de origem)
+      const ex = q.x - ux * head, ey = q.y - uy * head; // base da ponta
+      const bx = q.x - ux * S * 0.04, by = q.y - uy * S * 0.04; // ponta no centro do destino
+      const nx = -uy, ny = ux;
+      const fill = a.hint ? 'rgba(255,158,0,.86)' : 'rgba(255,158,0,.82)';
+      const stroke = a.hint ? 'rgba(255,120,0,.95)' : 'rgba(255,140,0,.92)';
+      const poly = [
+        [sx + nx * shaft / 2, sy + ny * shaft / 2],
+        [ex + nx * shaft / 2, ey + ny * shaft / 2],
+        [ex + nx * width / 2, ey + ny * width / 2],
+        [bx, by],
+        [ex - nx * width / 2, ey - ny * width / 2],
+        [ex - nx * shaft / 2, ey - ny * shaft / 2],
+        [sx - nx * shaft / 2, sy - ny * shaft / 2],
+      ].map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+      parts.push(`<polygon points="${poly}" fill="${fill}" stroke="${stroke}" stroke-width="5" stroke-linejoin="round" data-arrow="${a.from}${a.to}"/>`);
+    }
+    svg.innerHTML = parts.join('');
   }
 
   parseBoard(fen) {
@@ -673,6 +826,7 @@ class Game {
     // Sem marcacoes no tabuleiro: nada de bolinhas, selecao, xeque ou dica pintados.
     this.applySettings();
     this.renderMoves();
+    this.renderArrows();
     this.renderEval(st);
     this.refreshStatus();
     this.updatePlayerCards();
@@ -747,13 +901,14 @@ class Game {
       const latestB = i + 1 === this.moves.length - 1 ? 'latest' : '';
       const rv = this.lastReview && this.lastReview.moves ? this.lastReview.moves : null;
       const mark = (idx) => {
-        if (!rv || !rv[idx]) return '';
-        const k = rv[idx].kind;
-        if (!k || k === 'forced') return '';
-        const KINDS = { best: 'Ótimo', excellent: 'Excelente', good: 'Bom', inaccuracy: 'Imprecisão', mistake: 'Erro', blunder: 'Erro grave' };
-        return `<i class="rv-dot k-${k}" title="${KINDS[k] || k}"></i>`;
+        // 1) classificacao em tempo real (Stockfish logo apos o lance)
+        const live = this.liveMarks[idx];
+        if (live && live.kind) return symHtml(live.kind, 'sym-live');
+        // 2) revisao final da partida (quando disponivel)
+        if (rv && rv[idx] && rv[idx].kind) return symHtml(rv[idx].kind, 'sym-review');
+        return '';
       };
-      parts.push(`<div class="moves-row"><span class="num">${n}.</span><span class="mv ${latest}">${esc(w)}${mark(i)}</span><span class="mv ${latestB}">${esc(b)}${mark(i + 1)}</span></div>`);
+      parts.push(`<div class="moves-row"><span class="num">${n}.</span><span class="mv ${latest}">${mark(i)}<span class="san">${esc(w)}</span></span><span class="mv ${latestB}">${b ? mark(i + 1) + `<span class="san">${esc(b)}</span>` : ''}</span></div>`);
     }
     list.innerHTML = parts.join('');
     list.scrollTop = list.scrollHeight;
@@ -815,7 +970,8 @@ class Game {
   }
 
   updatePlayerCards() {
-    const ai = AI_NAMES[this.level] || AI_NAMES.random;
+    const r = this.rating;
+    const ai = { name: `Xadrez IA (${r})`, rating: ratingName(r) };
     const topIsEngine = this.engineColor === 'b';
     const topName = $('playerTop').querySelector('.player-name');
     const topRating = $('playerTop').querySelector('.player-rating');
@@ -889,51 +1045,11 @@ class Game {
     this.result = { title, text, winner, reason, playerWon };
   }
 
-  checkPuzzle() {
-    const last = this.moves[this.moves.length - 1];
-    const st = this.state;
-    const solved = this.puzzleSolution ? last === this.puzzleSolution : (st.mate || st.status === 'checkmate' || st.over);
-    if (solved) {
-      this.over = true;
-      this.result = { title: 'Puzzle resolvido!', text: 'Mate em 1 encontrado.', winner: 'Brancas', reason: 'mate em 1', playerWon: true };
-      this.sound.play('game-end');
-      try {
-        const solved = JSON.parse(localStorage.getItem('xa_puzzles') || '[]');
-        const id = this.puzzleId ?? 0;
-        if (id && !solved.includes(id)) { solved.push(id); localStorage.setItem('xa_puzzles', JSON.stringify(solved)); }
-      } catch (err) { /* ignora */ }
-      this.refreshStatus();
-      $('resultBadge').textContent = 'OK';
-      $('resultBadge').style.color = '#81b64c';
-      $('resultTitle').textContent = this.result.title;
-      $('resultText').textContent = this.result.text;
-      $('modalResult').hidden = false;
-      return;
-    }
-    this.moves.pop();
-    this.sound.play('illegal');
-    toast('Ainda nao! Tente outro lance.', 1800);
-    this.clearSelection();
-  }
-
   finish(st) {
     if (this.over) return;
     this.over = true;
     this.stopClock();
     this.thinking = false;
-    if (this.puzzleMode) {
-      if (st.mate || st.status === 'checkmate') {
-        this.result = { title: 'Puzzle resolvido!', text: 'Mate em 1 encontrado.', winner: 'Brancas', reason: 'mate em 1', playerWon: true };
-        $('resultBadge').textContent = 'OK';
-        $('resultBadge').style.color = '#81b64c';
-        $('resultTitle').textContent = this.result.title;
-        $('resultText').textContent = this.result.text;
-        $('modalResult').hidden = false;
-      } else {
-        this.over = false;
-      }
-      return;
-    }
     let winner = 'Empate';
     let reason = '';
     let winnerSide = 0;
@@ -950,12 +1066,10 @@ class Game {
     if (!this.result) this.tagResult(winner, reason, winnerSide);
     this.sound.play('game-end');
     this.refreshStatus();
-    if (!this.puzzleMode) {
-      const wins = JSON.parse(localStorage.getItem('xa_wins') || '0');
-      if (this.result && this.result.playerWon) {
-        localStorage.setItem('xa_wins', String(Number(wins) + 1));
-        unlock('win1', 'Conquista: primeira vit?ria!');
-      }
+    const wins = JSON.parse(localStorage.getItem('xa_wins') || '0');
+    if (this.result && this.result.playerWon) {
+      localStorage.setItem('xa_wins', String(Number(wins) + 1));
+      unlock('win1', 'Conquista: primeira vitória!');
     }
     this.reportGame();
     const badge = $('resultBadge');
@@ -973,12 +1087,13 @@ class Game {
 
   // Envia a partida ao Stockfish para analise lance a lance e registra o rating estimado.
   async analyzeFinishedGame() {
-    if (this.puzzleMode || !this.serverOnline) return;
+    if (!this.serverOnline) return;
     const moves = this.moves.slice();
     if (!moves.length) return;
     const startFen = this.extraFen || START_FEN;
     const session = this.sessionId;
     const playerColor = this.playerColor;
+    const ratingOfBot = this.rating;
     const rv = $('resultReview');
     if (rv) { rv.hidden = false; rv.innerHTML = '<div class="review-head"><h3>Análise do Stockfish</h3><span class="review-engine">Stockfish</span></div><div class="review-status">Analisando lance a lance…</div>'; }
     const res = await api.analyzeGame(startFen, moves, 12);
@@ -987,6 +1102,7 @@ class Game {
       if (rv) rv.innerHTML = '<div class="review-head"><h3>Análise do Stockfish</h3></div><div class="review-status">Análise indisponível offline.</div>';
       return;
     }
+    res.ratingBot = ratingOfBot;
     this.lastReview = res;
     this.renderReview(res, playerColor);
     // registra o rating estimado do jogador no historico
@@ -1001,7 +1117,8 @@ class Game {
         rating: Math.round(rating * 10) / 10,
         accuracy: acc,
         result: this.result ? (this.result.winner === 'Empate' ? 'draw' : this.result.playerWon ? 'win' : 'loss') : 'draw',
-        level: this.level,
+        level: String(ratingOfBot),
+        ratingBot: ratingOfBot,
         moves: moves.length,
         engine: res.engine || 'Stockfish',
         blunders: counts.blunder || 0,
@@ -1017,7 +1134,6 @@ class Game {
     const rv = $('resultReview');
     if (!rv) return;
     const side = playerColor === 'w' ? 'w' : 'b';
-    const KINDS = { best: ['Ótimo', '#81b64c'], excellent: ['Excelente', '#5fa5d9'], good: ['Bom', '#a8b3a0'], inaccuracy: ['Imprecisão', '#f0b429'], mistake: ['Erro', '#e07a2f'], blunder: ['Erro grave', '#d9544d'] };
     const accW = res.accuracy ? res.accuracy.w : 0;
     const accB = res.accuracy ? res.accuracy.b : 0;
     const estW = res.estimated ? res.estimated.w : 0;
@@ -1030,9 +1146,9 @@ class Game {
     parts.push(`<div class="review-head"><h3>Análise do Stockfish</h3><span class="review-engine">${esc(res.engine || 'Stockfish')}</span></div>`);
     parts.push(`<div class="review-side">
       <div class="review-card"><span>Precisão (você)</span><strong>${accPlayer.toFixed(1)}%</strong><small>Rating estimado ${Math.round(estPlayer)}</small></div>
-      <div class="review-card"><span>Adversário</span><strong>${(side === 'w' ? accB : accW).toFixed(1)}%</strong><small>Rating estimado ${Math.round(side === 'w' ? estB : estW)}</small></div>
+      <div class="review-card"><span>Adversário (IA ${res.ratingBot != null ? res.ratingBot : this.rating})</span><strong>${(side === 'w' ? accB : accW).toFixed(1)}%</strong><small>Rating estimado ${Math.round(side === 'w' ? estB : estW)}</small></div>
     </div>`);
-    parts.push(`<div class="review-counts">${['best','excellent','good','inaccuracy','mistake','blunder'].map((k) => `<span><i class="k-${k}"></i>${KINDS[k][0]}: ${c[k] || 0}</span>`).join('')}</div>`);
+    parts.push(`<div class="review-counts">${KIND_ORDER.map((k) => `<span title="${esc(KIND_META[k].label)}"><span class="rc-sym" style="color:${KIND_META[k].color}">${esc(KIND_META[k].symbol)}</span>${esc(KIND_META[k].label)}: ${c[k] || 0}</span>`).join('')}</div>`);
     parts.push(reviewGraphSvg(res));
     parts.push(`<div class="review-list" id="reviewList">${reviewRowsHtml(res)}</div>`);
     rv.innerHTML = parts.join('');
@@ -1041,7 +1157,7 @@ class Game {
   }
 
   async reportGame() {
-    if (!this.serverOnline || this.puzzleMode) return;
+    if (!this.serverOnline) return;
     try {
       const res = await api.gameEnd(this.moves, this.engineColor, this.result ? this.result.winner : 'Empate');
       if (res && res.status) this.updateStats(res.status);
@@ -1053,9 +1169,9 @@ class Game {
   // Envia o estado atual para o servidor Python: ele responde com o lance da IA
   // (quando o nivel usa a IA estudada) e registra a partida para treinar o modelo.
   async syncServer() {
-    if (!this.serverOnline || this.puzzleMode) return;
+    if (!this.serverOnline) return;
     try {
-      const res = await api.reportMove({ moves: this.moves, fen: this.state.fen, engine_color: this.engineColor, level: this.level });
+      const res = await api.reportMove({ moves: this.moves, fen: this.state.fen, engine_color: this.engineColor, level: String(this.rating), rating: this.rating });
       if (res && res.status) updateStats(res.status);
     } catch (e) { /* servidor pode estar reiniciando */ }
   }
@@ -1069,10 +1185,12 @@ class Game {
 
   // desfaz o ultimo lance do jogador (e o lance da IA que veio depois)
   undo() {
-    if (this.thinking || !this.moves.length || this.puzzleMode) return;
+    if (this.thinking || !this.moves.length) return;
     this.sessionId++;
     this.over = false;
     this.result = null;
+    this.arrows = [];
+    this.hintMove = null;
     $('modalResult').hidden = true;
     let removed = 0;
     while (this.moves.length) {
@@ -1085,6 +1203,11 @@ class Game {
       if (moverColor === this.playerColor) break;
     }
     if (removed === 0) return;
+    // remove tambem as classificacoes ao vivo dos indices apagados
+    for (const k of Object.keys(this.liveMarks)) if (Number(k) >= this.moves.length) delete this.liveMarks[k];
+    this.lastReview = null;
+    this.liveInfo = null;
+    this.updateLivePanel();
     this.clearSelection();
     if (this.clockEnabled) this.startClock();
     this.renderAll();
@@ -1108,6 +1231,7 @@ class Game {
     }
     if (move) {
       this.hintMove = move;
+      this.renderArrows();
       toast(`Dica: ${this.sanPreview(move)}`);
       this.sound.play('move-self');
     }
@@ -1170,7 +1294,6 @@ function reviewGraphSvg(res) {
 function reviewRowsHtml(res) {
   const items = res.moves || [];
   const sans = res.sans || [];
-  const KINDS = { best: ['Ótimo', '#81b64c'], excellent: ['Excelente', '#5fa5d9'], good: ['Bom', '#a8b3a0'], inaccuracy: ['Imprecisão', '#f0b429'], mistake: ['Erro', '#e07a2f'], blunder: ['Erro grave', '#d9544d'], forced: ['Forçado', '#7a7870'] };
   if (!items.length) return '<div class="review-status">Sem lances registrados.</div>';
   const rows = [];
   for (let i = 0; i < items.length; i += 2) {
@@ -1178,9 +1301,8 @@ function reviewRowsHtml(res) {
     const w = items[i], b = items[i + 1];
     const fmt = (m, idx) => {
       if (!m) return '<span></span>';
-      const k = KINDS[m.kind] || ['', '#888'];
       const san = sans[idx] || m.san || m.uci || '';
-      return `<span class="rv"><i class="k-${m.kind}"></i>${esc(san)}</span>`;
+      return `<span class="rv">${symHtml(m.kind)}<span class="san">${esc(san)}</span></span>`;
     };
     rows.push(`<div class="review-row"><span class="num">${n}.</span>${fmt(w, i)}${fmt(b, i + 1)}</div>`);
   }
@@ -1219,9 +1341,9 @@ async function refreshProgress() {
     const ds = d && !isNaN(d) ? d.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
     const cls = h.result === 'win' ? 'res-win' : h.result === 'loss' ? 'res-loss' : 'res-draw';
     const rl = h.result === 'win' ? 'Vitória' : h.result === 'loss' ? 'Derrota' : 'Empate';
-    return `<tr><td>${esc(ds)}</td><td class="num">${Math.round(h.rating)}</td><td class="num">${Number(h.accuracy || 0).toFixed(1)}%</td><td class="${cls}">${rl}</td><td>${esc(h.level || '')}</td><td class="num">${h.moves || 0}</td><td class="num">${h.blunders || 0}/${h.mistakes || 0}/${h.inaccuracies || 0}</td></tr>`;
+    return `<tr><td>${esc(ds)}</td><td class="num">${Math.round(h.rating)}</td><td class="num">${Number(h.accuracy || 0).toFixed(1)}%</td><td class="${cls}">${rl}</td><td>${esc(/^\d+$/.test(String(h.level || '')) ? `IA ${h.level}` : (h.level || ''))}</td><td class="num">${h.moves || 0}</td><td class="num">${h.blunders || 0}/${h.mistakes || 0}/${h.inaccuracies || 0}</td></tr>`;
   }).join('');
-  tableBox.innerHTML = `<table class="rating-table"><thead><tr><th>Data</th><th>Rating</th><th>Precisão</th><th>Resultado</th><th>Nível</th><th>Lances</th><th>EG/Er/Imp</th></tr></thead><tbody>${rows}</tbody></table>`;
+  tableBox.innerHTML = `<table class="rating-table"><thead><tr><th>Data</th><th>Rating</th><th>Precisão</th><th>Resultado</th><th>IA</th><th>Lances</th><th>EG/Er/Imp</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
 function ratingChartSvg(hist) {
@@ -1296,7 +1418,7 @@ function toast(msg, ms = 2200) {
 
 function updateStats(status) {
   if (!status) return;
-  $('statLevel').textContent = status.level ?? '—';
+  $('statLevel').textContent = state.game ? state.game.rating : (status.level ?? '—');
   $('statProgress').textContent = `${Math.round((status.levelProgress || 0) * 100)}%`;
   $('statGames').textContent = status.gamesPlayed ?? '0';
   $('statProgressFill').style.transform = `scaleX(${status.levelProgress || 0})`;
@@ -1337,64 +1459,6 @@ async function refreshEnginePanel() {
   try { updateStats(await api.trainStatus()); } catch (e) { /* offline */ }
 }
 
-function renderPuzzles() {
-  const grid = $('puzzleGrid');
-  if (grid.dataset.rendered) return;
-  grid.dataset.rendered = '1';
-  grid.innerHTML = PUZZLES.map((p) => `
-    <div class="puzzle-card">
-      <h3>Puzzle ${p.id}: ${p.title}</h3>
-      <p>${p.hint}</p>
-      <code class="puzzle-fen">${p.fen}</code>
-      <button class="btn primary" data-fen="${p.fen}" data-id="${p.id}">Resolver</button>
-    </div>`).join('');
-  grid.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-fen]');
-    if (!btn) return;
-    const fen = btn.dataset.fen;
-    try {
-      const solved = JSON.parse(localStorage.getItem('xa_puzzles') || '[]');
-      if (solved.includes(Number(btn.dataset.id))) { toast('Puzzle j\u00e1 resolvido. Escolha outro!'); return; }
-    } catch (err) { /* ignora */ }
-    for (const b of document.querySelectorAll('.side-item[data-view]')) b.classList.toggle('active', b.dataset.view === 'play');
-    for (const v of document.querySelectorAll('.view')) v.classList.toggle('active', v.id === 'view-play');
-    state.game.loadPuzzle(fen);
-    state.game.puzzleId = Number(btn.dataset.id || 0);
-  });
-}
-
-// Carrega uma posicao de puzzle: jogador (brancas) procura o mate em um lance.
-Game.prototype.loadPuzzle = function loadPuzzle(fen) {
-  this.sessionId++;
-  this.engineRunning = false;
-  this.thinking = false;
-  this.moves = [];
-  this.over = false;
-  this.result = null;
-  this.thinking = false;
-  this.puzzleMode = true;
-  this.puzzleStartFen = fen;
-  this.puzzleSolution = null;
-  this.clockEnabled = false;
-  this.stopClock();
-  this.board.setOrientation('w');
-  this.playerColor = 'w';
-  this.engineColor = 'b';
-  this.extraFen = fen.trim();
-  this._stateKey = null;
-  this.selected = null;
-  this.puzzleStartFen = this.extraFen;
-  // A solucao e aceita por mate na posicao (qualquer lance que dê mate) em vez de um unico lance fixo.
-  this.puzzleSolution = null;
-  this.puzzleId = fen.id || 0;
-  this.clearHint();
-  $('modalResult').hidden = true;
-  toast('Puzzle carregado \u2014 encontre o mate em 1!');
-  this.renderAll();
-};
-
-window.__xa_renderPuzzles = renderPuzzles;
-
 async function boot() {
   const sound = sharedSound;
   await sound.preload();
@@ -1425,7 +1489,10 @@ async function boot() {
     if (ok) {
       api.ping().then(() => {});
       fetch('/api/ping').then((r) => r.json()).then((p) => {
-        $('engineTag').textContent = p && p.stockfish ? 'Rust + Python + Stockfish' : 'Rust WASM + Python';
+        const nm = (p && (p.stockfishVersion || p.stockfish_name || '')) || '';
+        $('engineTag').textContent = p && p.stockfish ? (nm ? `Rust + Python + ${nm}` : 'Rust + Python + Stockfish') : 'Rust WASM + Python';
+        const tag = $('sfVersionTag');
+        if (tag && p && p.stockfish) tag.textContent = nm || 'Stockfish';
       }).catch(() => { $('engineTag').textContent = 'Rust WASM + Python'; });
       refreshStats();
       refreshProgress();
@@ -1452,7 +1519,6 @@ async function boot() {
   });
 
   window.__xa = state; // util para testes automatizados
-  window.__xa_refreshPuzzles = renderPuzzles;
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

@@ -23,8 +23,13 @@ export async function status() {
   try { return await req('/api/status'); } catch { return null; }
 }
 
-export async function engineMove(fen, label) {
-  try { return await post('/api/move', { fen, label }); } catch { return null; }
+export async function engineMove(fen, rating) {
+  try { return await post('/api/move', { fen, rating }); } catch { return null; }
+}
+
+// Classifica um lance em tempo real com o Stockfish (simbolo estilo chess.com).
+export async function classifyMove(payload) {
+  try { return await post('/api/classify', payload); } catch { return null; }
 }
 
 export async function reportMove(payload) {

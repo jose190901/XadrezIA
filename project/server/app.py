@@ -84,7 +84,7 @@ def status_payload() -> dict:
         train["games"] = TRAIN.get("games", 0)
     return {
         "name": "XadrezIA",
-        "version": "3.0",
+        "version": "4.0",
         "level": lvl,
         "levelProgress": round(m.level_progress(), 4),
         "updates": m.updates,
@@ -251,6 +251,30 @@ def choose_move(fen: str, label: str) -> dict:
     }
 
 
+def choose_move_rating(fen: str, rating) -> dict:
+    """Escolhe o lance da IA usando o rating 100-2900 (Stockfish 19 real)."""
+    try:
+        r = int(float(rating))
+    except (TypeError, ValueError):
+        r = 1500
+    r = max(stockfish_mod.RATING_MIN, min(stockfish_mod.RATING_MAX, r))
+    if not stockfish_mod.find_stockfish():
+        out = choose_move(fen, "master")
+        out["rating"] = r
+        out["opponentName"] = stockfish_mod.name_for_rating(r)
+        return out
+    try:
+        res = stockfish_mod.choose_move_by_rating(fen, r)
+    except Exception as exc:
+        out = choose_move(fen, "club")
+        out["engine"] = "Python fallback"
+        out["error"] = str(exc)
+        out["rating"] = r
+        return out
+    res["opponentName"] = stockfish_mod.name_for_rating(r)
+    return res
+
+
 def learn_from_game(payload: dict) -> dict:
     ctl = controller()
     moves = payload.get("moves") or []
@@ -317,7 +341,7 @@ def api_json(handler: BaseHTTPRequestHandler, obj: dict, code: int = 200) -> Non
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "XadrezIA/3.0"
+    server_version = "XadrezIA/4.0"
 
     # ---------------------------------------------------------------- helpers
     def _body(self) -> dict:
@@ -340,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         try:
             if path == "/api/ping":
-                return api_json(self, {"ok": True, "name": "XadrezIA", "version": "3.0", "stockfish": bool(stockfish_mod.find_stockfish())})
+                return api_json(self, {"ok": True, "name": "XadrezIA", "version": "4.0", "stockfish": bool(stockfish_mod.find_stockfish()), "stockfishVersion": stockfish_name()})
             if path == "/api/rating":
                 return api_json(self, rating_payload())
             if path == "/api/eval":
@@ -412,14 +436,38 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     return api_json(self, {"error": "FEN invalido"}, 400)
                 label = str(body.get("label") or body.get("level") or "club")
-                # sync do jogo (moves presente): so responde com lance para os niveis altos; quem pensa e o WASM
+                rating = body.get("rating")
                 if isinstance(body.get("moves"), list):
                     board = chess.Board(fen)
                     engine_turn = body.get("engine_color") and board.turn == (chess.WHITE if body.get("engine_color") == "w" else chess.BLACK)
                     if not engine_turn:
                         return api_json(self, {"registered": True, "move": None, "status": status_payload()})
+                    if rating is not None:
+                        return api_json(self, choose_move_rating(fen, rating))
                     label = "master"
+                if rating is not None:
+                    return api_json(self, choose_move_rating(fen, rating))
                 return api_json(self, choose_move(fen, label))
+            if path == "/api/classify":
+                fen = str(body.get("fen") or chess.STARTING_FEN)
+                uci = str(body.get("uci") or "")
+                try:
+                    chess.Board(fen)
+                except ValueError:
+                    return api_json(self, {"ok": False, "error": "FEN invalido"}, 400)
+                try:
+                    depth = max(6, min(16, int(body.get("depth", 10) or 10)))
+                except (TypeError, ValueError):
+                    depth = 10
+                if not stockfish_mod.find_stockfish():
+                    return api_json(self, {"ok": False, "error": "Stockfish nao encontrado"})
+                try:
+                    res = stockfish_mod.classify_played_uci(fen, uci, depth=depth)
+                except Exception as exc:
+                    res = {"ok": False, "error": str(exc)}
+                res["rating"] = None
+                res.pop("rating", None)
+                return api_json(self, res)
             if path == "/api/rating":
                 return api_json(self, record_rating(body if isinstance(body, dict) else {}))
             if path == "/api/eval":

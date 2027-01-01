@@ -18,8 +18,7 @@
     </a>
     <nav class="side-nav">
       <button class="side-item active" data-view="play" title="Jogar"><span class="ico" aria-hidden="true">♟</span><span>Jogar</span></button>
-      <button class="side-item" data-view="puzzles" title="Puzzles"><span class="ico" aria-hidden="true">♞</span><span>Puzzles</span></button>
-      <button class="side-item" data-view="learn" title="Aprender"><span class="ico" aria-hidden="true">♜</span><span>Aprender</span></button>
+      <button class="side-item" data-view="analysis" title="Símbolos dos lances e análise ao vivo"><span class="ico" aria-hidden="true">♞</span><span>Análise</span></button>
       <button class="side-item" data-view="progress" title="Seu progresso e rating"><span class="ico" aria-hidden="true">♚</span><span>Progresso</span></button>
       <button class="side-item" data-view="engine" title="Motor e treino"><span class="ico" aria-hidden="true">♛</span><span>Motor</span></button>
     </nav>
@@ -55,7 +54,7 @@
               <div class="ranks" id="ranks" aria-hidden="true"></div>
               <div class="board-wrap" id="boardWrap">
                 <div class="board" id="board" role="grid" aria-label="Tabuleiro de xadrez" tabindex="0"></div>
-                <div class="board-overlay" id="boardOverlay" hidden></div>
+                <svg class="board-overlay" id="boardOverlay" viewBox="0 0 800 800" preserveAspectRatio="none" aria-hidden="true"></svg>
                 <div class="promo" id="promo" hidden></div>
               </div>
               <div class="files" id="files" aria-hidden="true"></div>
@@ -103,13 +102,16 @@
           </div>
 
           <div class="opponent-box">
-            <label class="lbl" for="levelSelect">Nível da IA</label>
-            <div class="segmented" id="levelSelect" role="radiogroup" aria-label="Nível da IA">
-              <button data-level="random" class="active" role="radio" aria-checked="true">Iniciante</button>
-              <button data-level="novice" role="radio" aria-checked="false">Aprendiz</button>
-              <button data-level="club" role="radio" aria-checked="false">Clube</button>
-              <button data-level="expert" role="radio" aria-checked="false">Expert</button>
-              <button data-level="master" role="radio" aria-checked="false">Mestre</button>
+            <div class="rating-head">
+              <label class="lbl" for="ratingSlider">Força da IA (rating)</label>
+              <div class="rating-current"><strong id="ratingValue">1500</strong><span id="ratingName">Intermediário</span></div>
+            </div>
+            <div class="rating-slider" id="ratingSliderWrap">
+              <div class="rating-track" aria-hidden="true"><div class="rating-track-fill" id="ratingFill"></div></div>
+              <input type="range" id="ratingSlider" min="100" max="2900" step="10" value="1500" aria-label="Rating da IA de 100 a 2900" aria-valuetext="1500">
+              <div class="rating-ticks" aria-hidden="true">
+                <span style="left:0%">100</span><span style="left:11%">400</span><span style="left:21%">700</span><span style="left:32%">1000</span><span style="left:43%">1300</span><span style="left:54%">1600</span><span style="left:64%">1900</span><span style="left:75%">2200</span><span style="left:86%">2500</span><span style="left:100%">2900</span>
+              </div>
             </div>
             <label class="lbl" for="sideSelect">Cor</label>
             <div class="segmented" id="sideSelect" role="radiogroup" aria-label="Escolher cor">
@@ -129,25 +131,35 @@
       </div>
     </section>
 
-    <!-- PUZZLES -->
-    <section class="view" id="view-puzzles">
+    <!-- ANÁLISE -->
+    <section class="view" id="view-analysis">
       <div class="card-page">
-        <h2>Puzzles</h2>
-        <p class="muted">Mate em um lance. Encontre a jogada que decide a partida.</p>
-        <div class="puzzle-grid" id="puzzleGrid"></div>
-      </div>
-    </section>
-
-    <!-- APRENDER -->
-    <section class="view" id="view-learn">
-      <div class="card-page">
-        <h2>Como jogar</h2>
-        <p class="muted">Tudo funciona offline: tabuleiro, regras e IA rodam no seu computador.</p>
-        <div class="learn-grid">
-          <div class="learn-card"><h3>Jogar</h3><p>Clique em uma peça e depois na casa de destino, ou arraste-a. O tabuleiro mostra apenas o último lance. Use <b>Dica</b> para ver um lance sugerido (Stockfish) e <b>Voltar</b> para desfazer seu último lance. Ao terminar, cada partida é analisada pelo Stockfish e entra na sua linha do tempo de rating.</p></div>
-          <div class="learn-card"><h3>IA que evolui</h3><p>A IA aprende com cada partida que você termina (vitória, derrota ou empate) e também treina contra si mesma com TD(λ). O nível sobe conforme os pesos são atualizados.</p></div>
-          <div class="learn-card"><h3>Promoção e roque</h3><p>Peões que chegam à última fileira abrem o seletor de promoção (Dama, Torre, Bispo, Cavalo). O roque é feito arrastando o rei duas casas.</p></div>
-          <div class="learn-card"><h3>Atalhos</h3><p><kbd>N</kbd> novo jogo · <kbd>F</kbd> girar tabuleiro · <kbd>H</kbd> dica · <kbd>Z</kbd> voltar · <kbd>R</kbd> desistir</p></div>
+        <h2>Análise em tempo real <span class="st-version" id="sfVersionTag">Stockfish</span></h2>
+        <p class="muted">Cada lance recebe um símbolo imediatamente ao ser jogado, comparando com a melhor jogada do Stockfish. Os símbolos aparecem na frente de cada lance na lista.</p>
+        <div class="analysis-grid">
+          <div class="panel-box">
+            <h3>Símbolos dos lances</h3>
+            <div class="legend-grid" id="legendGrid"></div>
+          </div>
+          <div class="panel-box">
+            <h3>Avaliação ao vivo</h3>
+            <div class="live-eval" id="liveEvalBox">
+              <div class="live-row"><span>Vantagem</span><strong id="liveEvalValue">0.0</strong></div>
+              <div class="live-row"><span>Último lance</span><strong id="liveEvalMark">—</strong></div>
+              <div class="live-row"><span>Melhor lance</span><strong id="liveEvalBest">—</strong></div>
+              <div class="live-row"><span>Linha principal</span><strong id="liveEvalPv">—</strong></div>
+              <div class="live-row"><span>Profundidade</span><strong id="liveEvalDepth">—</strong></div>
+            </div>
+          </div>
+        </div>
+        <div class="panel-box">
+          <h3>Como funciona</h3>
+          <ul class="help-list">
+            <li>Símbolos na frente de cada lance: <b>★</b> melhor, <b>✓</b> excelente, <b>·</b> bom, <b>☕</b> teoria, <b>→</b> forçado, <b>!?</b> imprecisão, <b>?</b> erro, <b>??</b> erro grave, <b>!</b> ótimo, <b>!!</b> brilhante e <b>✕</b> perdido.</li>
+            <li>Segure o <b>botão direito</b> e arraste de uma casa a outra para desenhar setas laranja (quantas quiser). Clique com o <b>esquerdo</b> ou faça um lance para apagá-las.</li>
+            <li><b>Dica</b> mostra a melhor jogada com uma seta laranja no tabuleiro.</li>
+            <li>Use a linha do tempo de rating (100–2900) para escolher a força da IA.</li>
+          </ul>
         </div>
       </div>
     </section>
@@ -220,13 +232,16 @@
     <p class="muted">Escolha como quer começar.</p>
     <div class="new-opts">
       <div class="opt-block">
-        <span class="opt-title">Nível da IA</span>
-        <div class="segmented" id="modalLevel" role="radiogroup" aria-label="Nível da IA no novo jogo">
-          <button type="button" data-level="random" class="active" role="radio" aria-checked="true">Iniciante</button>
-          <button type="button" data-level="novice" role="radio" aria-checked="false">Aprendiz</button>
-          <button type="button" data-level="club" role="radio" aria-checked="false">Clube</button>
-          <button type="button" data-level="expert" role="radio" aria-checked="false">Expert</button>
-          <button type="button" data-level="master" role="radio" aria-checked="false">Mestre</button>
+        <span class="opt-title">Força da IA (rating)</span>
+        <div class="rating-head">
+          <div class="rating-current"><strong id="modalRatingValue">1500</strong><span id="modalRatingName">Intermediário</span></div>
+        </div>
+        <div class="rating-slider" id="modalRatingWrap">
+          <div class="rating-track" aria-hidden="true"><div class="rating-track-fill" id="modalRatingFill"></div></div>
+          <input type="range" id="modalRating" min="100" max="2900" step="10" value="1500" aria-label="Rating da IA no novo jogo" aria-valuetext="1500">
+          <div class="rating-ticks" aria-hidden="true">
+            <span style="left:0%">100</span><span style="left:21%">700</span><span style="left:43%">1300</span><span style="left:64%">1900</span><span style="left:86%">2500</span><span style="left:100%">2900</span>
+          </div>
         </div>
       </div>
       <label class="opt-row"><input type="checkbox" id="optFlip"> Girar o tabuleiro (jogar de pretas)</label>

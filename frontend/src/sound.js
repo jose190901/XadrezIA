@@ -1,4 +1,4 @@
-// Sons do tabuleiro (arquivos WAV do chess.com em assets/sounds).
+// Sons do tabuleiro: WAVs suaves sintetizados localmente em assets/sounds (nada copiado de terceiros).
 export class SoundBoard {
   constructor() {
     this.enabled = true;

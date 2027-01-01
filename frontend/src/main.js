@@ -61,14 +61,14 @@ class Game {
     this.timer = null;
     this.lastTick = 0;
     this.clockEnabled = true;
-    // Preferencias (persistidas no navegador). Marcacoes do tabuleiro foram removidas:
-    // apenas o ultimo lance fica destacado.
+    // Preferencias (persistidas no navegador). Ultimo lance fica destacado; ao clicar
+    // numa peca aparecem as bolinhas cinzas translucidas dos movimentos legais.
     let prefs = {};
     try { prefs = JSON.parse(localStorage.getItem('xa_prefs') || '{}') || {}; } catch (_) { prefs = {}; }
     this.showEval = prefs.showEval !== false;
     this.realtimeEval = prefs.realtimeEval !== false;
     if (prefs.sound === false) this.sound.enabled = false;
-    this.showDots = false;
+    this.showDots = prefs.showDots !== false;
     this._evalToken = 0;
     this.userRating = 1200;
     this.lastReview = null;
@@ -85,7 +85,7 @@ class Game {
   }
 
   savePrefs() {
-    try { localStorage.setItem('xa_prefs', JSON.stringify({ sound: this.sound.enabled, showEval: this.showEval, realtimeEval: this.realtimeEval, rating: this.rating })); } catch (_) { /* ignora */ }
+    try { localStorage.setItem('xa_prefs', JSON.stringify({ sound: this.sound.enabled, showEval: this.showEval, realtimeEval: this.realtimeEval, showDots: this.showDots, rating: this.rating })); } catch (_) { /* ignora */ }
   }
 
   // ------------------------------------------------------------ estado
@@ -462,12 +462,14 @@ class Game {
       $('setSound').checked = this.sound.enabled;
       $('setEval').checked = this.showEval;
       if ($('setRealtimeEval')) $('setRealtimeEval').checked = this.realtimeEval;
+      if ($('setDots')) $('setDots').checked = this.showDots;
       this.showModal('modalSettings');
     });
     $('btnSaveSettings').addEventListener('click', () => {
       this.sound.enabled = $('setSound').checked;
       this.showEval = $('setEval').checked;
       if ($('setRealtimeEval')) this.realtimeEval = $('setRealtimeEval').checked;
+      if ($('setDots')) this.showDots = $('setDots').checked;
       this.savePrefs();
       this.applySettings();
       $('modalSettings').hidden = true;
@@ -621,8 +623,7 @@ class Game {
       if (piece && piece[0] === this.playerColor && legal.length) {
         this.clearHint();
         this.selected = sq;
-        this.board.clearHighlights();
-        this.board.setLastMove(...this.lastMoveSquares());
+        this.paintSelection();
         drag = { from: sq, x: e.clientX, y: e.clientY, moved: false };
         try { el.setPointerCapture?.(e.pointerId); } catch (_) { /* sintetico */ }
       } else if (this.selected) {
@@ -660,9 +661,8 @@ class Game {
       const wasDrag = drag.moved;
       drag = null;
       if (!wasDrag) {
-        // clique simples: selecao ja feita no pointerdown; reaplica marcas
-        this.board.clearHighlights();
-        this.board.setLastMove(...this.lastMoveSquares());
+        // clique simples: selecao ja feita no pointerdown; reaplica marcas (inclui bolinhas)
+        this.paintSelection();
         return;
       }
       const to = this.board.squareFromPoint(e.clientX, e.clientY);
@@ -670,8 +670,7 @@ class Game {
         const ok = this.tryMove(from, to);
         if (!ok) this.clearSelection();
       } else {
-        this.board.clearHighlights();
-        this.board.setLastMove(...this.lastMoveSquares());
+        this.paintSelection();
       }
     };
 
@@ -751,6 +750,17 @@ class Game {
     this.renderAll();
   }
 
+  // Pinta a selecao atual: casa selecionada + bolinhas cinzas (ou anel de captura) dos lances legais.
+  paintSelection() {
+    this.board.clearHighlights();
+    this.board.setLastMove(...this.lastMoveSquares());
+    if (!this.selected || !this.showDots) return;
+    const legal = this.legalFrom(this.selected);
+    if (!legal.length) return;
+    this.board.setSelected(this.selected);
+    this.board.setMoves(legal);
+  }
+
   clearHint() {
     this.hintMove = null;
     this.renderAll();
@@ -823,7 +833,7 @@ class Game {
     this.board.render(cap);
     this.board.clearHighlights();
     this.board.setLastMove(...this.lastMoveSquares());
-    // Sem marcacoes no tabuleiro: nada de bolinhas, selecao, xeque ou dica pintados.
+    if (this.selected && !this.over) this.paintSelection();
     this.applySettings();
     this.renderMoves();
     this.renderArrows();

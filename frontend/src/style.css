@@ -152,7 +152,19 @@ button:focus-visible, [tabindex]:focus-visible, input:focus-visible {
 .sq.last::after { content: ""; position: absolute; inset: 0; background: rgba(255, 255, 51, .5); z-index: 0; pointer-events: none; }
 .sq.last.dark::after { background: rgba(255, 255, 51, .38); }
 .sq .piece { position: relative; z-index: 2; }
-.sq .marker { display: none; }
+/* Selecao (clique na peca): tinta suave estilo chess.com */
+.sq.selected::after { content: ""; position: absolute; inset: 0; background: rgba(255, 255, 51, .55); z-index: 0; pointer-events: none; }
+.sq.selected.dark::after { background: rgba(255, 255, 0, .42); }
+/* Bolinhas cinzas translucidas dos movimentos legais e anel para capturas */
+.sq .marker { position: absolute; pointer-events: none; z-index: 1; display: none; }
+.sq .marker.dot {
+  display: block; width: 26%; height: 26%; left: 37%; top: 37%; border-radius: 50%;
+  background: rgba(0, 0, 0, .18);
+}
+.sq .marker.ring {
+  display: block; inset: 0; border-radius: 50%;
+  background: radial-gradient(circle, transparent 0 76%, rgba(0, 0, 0, .16) 77% 100%);
+}
 
 .promo {
   position: absolute; z-index: 20; background: #fff; border-radius: 8px; box-shadow: var(--shadow);

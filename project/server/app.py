@@ -162,7 +162,9 @@ def rating_payload() -> dict:
                 data = {}
         except Exception:
             data = {}
-        hist = [h for h in (data.get("history") or []) if isinstance(h, dict)]
+        # registros antigos (estimador v1: precisao -> rating, teto 3400) ficam fora
+        # da linha do tempo; o grafico usa apenas o estimador atual (v2, teto 2900)
+        hist = [h for h in (data.get("history") or []) if isinstance(h, dict) and h.get("v", 0) >= 2]
         ratings = [float(h.get("rating", 0)) for h in hist if h.get("rating")]
         wins = sum(1 for h in hist if h.get("result") == "win")
         losses = sum(1 for h in hist if h.get("result") == "loss")
@@ -183,10 +185,11 @@ def record_rating(entry: dict) -> dict:
     """Acrescenta uma partida analisada ao historico de rating (rating estimado pelo Stockfish)."""
     rating = entry.get("rating")
     try:
-        rating = max(100.0, min(3400.0, float(rating)))
+        rating = max(100.0, min(float(stockfish_mod.RATING_MAX), float(rating)))
     except (TypeError, ValueError):
         return {"ok": False, "error": "rating invalido"}
     rec = {
+        "v": 2,
         "id": str(entry.get("id") or uuid.uuid4().hex[:12]),
         "date": entry.get("date") or datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "rating": round(rating, 1),
@@ -203,6 +206,9 @@ def record_rating(entry: dict) -> dict:
         data = rating_payload()
         hist = list(data["history"])
         # idempotente: mesma partida nao entra duas vezes
+        # partidas registradas com o estimador antigo (v<2, precisao -> rating)
+        # sao descartadas do grafico para a linha do tempo ficar consistente
+        hist = [h for h in hist if h.get("v", 0) >= 2]
         hist = [h for h in hist if h.get("id") != rec["id"]]
         hist.append(rec)
         hist = hist[-RATING_KEEP:]

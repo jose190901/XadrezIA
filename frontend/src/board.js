@@ -140,11 +140,33 @@ export class BoardView {
     if (ev) ev.hidden = !show;
   }
 
-  // O tabuleiro nao exibe marcacoes (bolinhas, selecao, xeque, dica): apenas o ultimo lance.
-  setCheck() {}
-  setSelected() {}
-  setMoves() {}
-  setHint() {}
+  // Selecao da peca + bolinhas cinza translucidas (movimentos legais) e anel de captura.
+  setSelected(sq) {
+    if (!sq) return;
+    this.squares.get(sq)?.classList.add('selected');
+  }
+
+  // moves: lista UCI (ex. "e2e4"); destinos com peca recebem anel, casas vazias recebem bolinha.
+  setMoves(moves) {
+    if (!moves || !moves.length) return;
+    const seen = new Set();
+    for (const uci of moves) {
+      const to = uci.slice(2, 4);
+      if (seen.has(to)) continue;
+      seen.add(to);
+      const cell = this.squares.get(to);
+      if (!cell) continue;
+      const marker = cell.querySelector('.marker');
+      if (!marker) continue;
+      const isCapture = Boolean(cell.querySelector('.piece')?.dataset.piece);
+      marker.className = `marker ${isCapture ? 'ring' : 'dot'}`;
+    }
+  }
+
+  setCheck(sq) {
+    if (!sq) return;
+    this.squares.get(sq)?.classList.add('check');
+  }
 
   squareFromPoint(clientX, clientY) {
     const rect = this.el.getBoundingClientRect();

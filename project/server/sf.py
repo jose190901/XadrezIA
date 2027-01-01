@@ -663,18 +663,54 @@ def review_moves(fens: list[str], ucis: list[str], infos_before: list[dict], inf
     return items
 
 
-def estimate_rating(accuracy: dict[str, float]) -> dict[str, int]:
-    """Rating estimado 100..3400 a partir da precisao (curva calibrada)."""
+# ------------------------------------------------------------------ rating estimado
+# A precisao (%) satura em ~100% para qualquer jogador razoavel em partidas curtas,
+# entao sozinha nao estima rating. O estimador usa a PERDA MEDIA em pontos de
+# probabilidade de vitoria (win% antes - win% depois do lance jogado) por lado,
+# com encolhimento bayesiano para uma partida finita (poucos lances = incerteza).
+_LOSS_ANCHORS: list[tuple[float, int]] = [
+    (0.05, 2900), (0.10, 2850), (0.20, 2700), (0.30, 2500), (0.45, 2300),
+    (0.65, 2100), (0.90, 1900), (1.30, 1700), (1.80, 1500), (2.50, 1300),
+    (3.40, 1120), (4.50, 930), (6.00, 760), (8.00, 600), (11.0, 470),
+    (16.0, 360), (25.0, 270), (40.0, 220),
+]
+_RATING_PRIOR_LOSS = 1.80   # perda media "esperada" de uma partida generica
+_RATING_PRIOR_WEIGHT = 2.0  # peso (em lances) dado ao prior
+
+
+def rating_from_loss(mean_loss: float) -> int:
+    """Converte perda media (win% por lance) em rating 100..2900."""
+    xs = [a for a, _ in _LOSS_ANCHORS]
+    ys = [r for _, r in _LOSS_ANCHORS]
+    m = max(0.0, min(40.0, float(mean_loss)))
+    if m <= xs[0]:
+        return int(ys[0])
+    for i in range(len(xs) - 1):
+        if xs[i] <= m <= xs[i + 1]:
+            t = (m - xs[i]) / (xs[i + 1] - xs[i])
+            return int(round(ys[i] + (ys[i + 1] - ys[i]) * t))
+    return int(ys[-1])
+
+
+def estimate_rating(losses: dict[str, list[float]] | dict[str, float]) -> dict[str, int]:
+    """Rating estimado 100..2900 por lado a partir das perdas (win%) por lance.
+
+    Aceita lista de perdas por cor (formatos {"w":[..],"b":[..]}) ou a media ja
+    agregada ({"w": media}). Lances de abertura/teoria e forcados chegam como 0.
+    """
     out: dict[str, int] = {}
     for color in ("w", "b"):
-        acc = max(0.0, min(100.0, float(accuracy.get(color, 0.0))))
-        if acc <= 30:
-            rating = 250 + 150 * (acc / 30.0)
-        elif acc <= 75:
-            rating = 400 + 1300 * ((acc - 30) / 45.0) ** 1.15
+        raw = losses.get(color, [])
+        if isinstance(raw, (int, float)):
+            vals = [float(raw)] if raw else []
         else:
-            rating = 1700 + 1700 * ((acc - 75) / 25.0) ** 1.4
-        out[color] = int(round(max(100, min(3400, rating))))
+            vals = [float(v) for v in raw]
+        n = len(vals)
+        if n == 0:
+            out[color] = 250
+            continue
+        mean = (sum(vals) + _RATING_PRIOR_LOSS * _RATING_PRIOR_WEIGHT) / (n + _RATING_PRIOR_WEIGHT)
+        out[color] = int(round(max(RATING_MIN, min(RATING_MAX, rating_from_loss(mean)))))
     return out
 
 
@@ -685,6 +721,7 @@ def finalize_review(san_list: list[str], items: list[dict], infos: list[dict],
 
     board = chess.Board(start_fen)
     acc: dict[str, list[float]] = {"w": [], "b": []}
+    losses: dict[str, list[float]] = {"w": [], "b": []}
     counts = {"w": {k: 0 for k in KINDS}, "b": {k: 0 for k in KINDS}}
     evals: list[float] = []
     for inf in infos:
@@ -725,6 +762,8 @@ def finalize_review(san_list: list[str], items: list[dict], infos: list[dict],
         if it["kind"] in ("book", "forced") or (it["loss"] < 1 and it["kind"] in ("best", "great", "brilliant")):
             a = 100.0
         acc[mover].append(a)
+        if it["kind"] not in ("book", "forced"):
+            losses[mover].append(loss_pts)
         counts[mover][it["kind"]] += 1
         try:
             board.push(chess.Move.from_uci(it["uci"]))
@@ -742,7 +781,7 @@ def finalize_review(san_list: list[str], items: list[dict], infos: list[dict],
         "evalsWhiteCp": ([int(items[0].get("evalBeforeWhiteRaw") or 0)] + [int(it.get("evalAfterWhiteRaw") or 0) for it in items]) if items and items[0].get("evalBeforeWhiteRaw") is not None else [int(inf.get("whiteCp") or 0) for inf in infos],
         "accuracy": accuracy,
         "counts": counts,
-        "estimated": estimate_rating(accuracy),
+        "estimated": estimate_rating(losses),
         "meta": meta or {},
     }
 
@@ -788,7 +827,7 @@ def analyze_moves(fen: str, moves: list[str], depth: int = 12, time_ms: int | No
                 "evals": [round((int(infos_before[0].get("whiteCp") or 0)) / 100.0, 2) if abs(int(infos_before[0].get("whiteCp") or 0)) < MATE_CP // 2 else (99.0 if int(infos_before[0].get("whiteCp") or 0) > 0 else -99.0)] if infos_before else [0.0],
                 "accuracy": {"w": 0.0, "b": 0.0},
                 "counts": {"w": {k: 0 for k in KINDS}, "b": {k: 0 for k in KINDS}},
-                "estimated": estimate_rating({"w": 0.0, "b": 0.0}),
+                "estimated": estimate_rating({"w": [], "b": []}),
                 "meta": {"depth": depth, "timeMs": time_ms}}
     infos_after.append(final)
     items = review_moves(fens, used, infos_before, infos_after)

@@ -34,13 +34,33 @@ class StockfishLogicTest(unittest.TestCase):
         self.assertAlmostEqual(sf.accuracy_from_winloss(0.2, 0.9), 100.0, places=2)  # melhora nao vira nota negativa
 
     def test_estimate_rating_range(self):
-        low = sf.estimate_rating({"w": 10, "b": 20})
-        mid = sf.estimate_rating({"w": 60, "b": 60})
-        high = sf.estimate_rating({"w": 95, "b": 99})
-        self.assertLess(low["w"], 400)
-        self.assertTrue(1200 < mid["w"] < 1800)
-        self.assertGreater(high["b"], 2500)
-        self.assertEqual(sf.estimate_rating({"w": 0, "b": 100})["w"], 250)
+        # estimador pela perda media por lance (win%); 100% de precisao em partida curta
+        # nao pode mais dar rating acima do slider (2900)
+        perfect = sf.estimate_rating({"w": [0.0] * 12, "b": [0.0] * 12})
+        for c in ("w", "b"):
+            self.assertGreaterEqual(perfect[c], 2500)
+            self.assertLessEqual(perfect[c], sf.RATING_MAX)
+        rnd = sf.estimate_rating({"w": [22.0] * 20, "b": [22.0] * 20})
+        self.assertLess(rnd["w"], 400)
+        mid = sf.estimate_rating({"w": [1.8] * 20, "b": [1.8] * 20})
+        self.assertTrue(1400 <= mid["w"] <= 1600)
+        empty = sf.estimate_rating({"w": [], "b": []})
+        self.assertEqual(empty["w"], 250)
+        # ambos acima do teto (ex.: 100% precisao) nunca passam de 2900
+        top = sf.estimate_rating({"w": [0.01] * 30, "b": [0.0] * 30})
+        self.assertLessEqual(top["w"], sf.RATING_MAX)
+        # lista longa de erros graves derruba o rating
+        bad = sf.estimate_rating({"w": [30.0] * 10, "b": [0.0] * 10})
+        self.assertLess(bad["w"], 300)
+        self.assertGreater(bad["b"], bad["w"])
+
+    def test_rating_from_loss_is_monotonic(self):
+        prev = sf.RATING_MAX
+        for m in (0.0, 0.1, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 40.0):
+            r = sf.rating_from_loss(m)
+            self.assertLessEqual(r, prev)
+            self.assertGreaterEqual(r, sf.RATING_MIN)
+            prev = r
 
 
 @unittest.skipUnless(HAVE_SF, "Stockfish nao encontrado em engines/stockfish/")

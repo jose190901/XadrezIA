@@ -121,4 +121,4 @@ python tests\test_engine.py
 
 10 verificações (avaliação, material, mate em 1, lances legais, aprendizado, níveis, persistência, controlador, recarga entre processos, busca com tempo esgotado). Também há `cargo test --release` em `engines\rust`.
 
-Com o Stockfish instalado, rode tambem `python -m unittest tests.test_stockfish` (ou `python tests\test_stockfish.py`): 10 verificacoes (classificacao de lances, probabilidade de vitoria, precisao, estimativa de rating e analise de uma partida com Stockfish).
+Com o Stockfish instalado, rode tambem `python -m unittest tests.test_stockfish` (ou `python tests\test_stockfish.py`): 11 verificacoes (classificacao de lances, probabilidade de vitoria, precisao, estimativa de rating e analise de uma partida com Stockfish).
